@@ -285,6 +285,36 @@ deploy)
     topology="${2:-}"
     ensure_namespace
     ensure_secret
+
+    # Guard against accidental TLS downgrade when re-running `deploy` (e.g.
+    # vertical scaling) in a fresh shell without TLS_ENABLED=true exported.
+    if [ "${TLS_ENABLED}" != "true" ]; then
+        live_tls_secret=""
+        case "${topology}" in
+        cluster)
+            live_tls_secret="$(kubectl get valkeycluster cluster -n "${NAMESPACE}" \
+                -o jsonpath='{.spec.networking.tls.certificates.server.secretName}' 2>/dev/null || true)"
+            ;;
+        sentinel)
+            if kubectl get statefulset valkey-sentinel -n "${NAMESPACE}" \
+                -o jsonpath='{.spec.template.spec.volumes[*].name}' 2>/dev/null | grep -qE '(^|[[:space:]])([^[:space:]]*-)?tls([[:space:]]|$)'; then
+                live_tls_secret="${TLS_SECRET_NAME}"
+            fi
+            ;;
+        demo)
+            if kubectl get deployment valkey-standalone -n "${NAMESPACE}" \
+                -o jsonpath='{.spec.template.spec.volumes[*].name}' 2>/dev/null | grep -qE '(^|[[:space:]])([^[:space:]]*-)?tls([[:space:]]|$)'; then
+                live_tls_secret="${TLS_SECRET_NAME}"
+            fi
+            ;;
+        esac
+        if [ -n "${live_tls_secret}" ]; then
+            echo "Keeping live TLS enabled (secret '${live_tls_secret}'); refusing silent downgrade to plaintext."
+            TLS_ENABLED="true"
+            TLS_SECRET_NAME="${live_tls_secret}"
+        fi
+    fi
+
     ensure_tls_secret
 
     if [ "${TLS_ENABLED}" = "true" ]; then

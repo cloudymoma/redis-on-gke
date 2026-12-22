@@ -9,6 +9,21 @@ PROJECT_ID="${PROJECT_ID:-${GOOGLE_CLOUD_PROJECT:-$(gcloud config get-value proj
 REGION="${REGION:-us-central1}"
 ZONE="${ZONE:-${REGION}-a}"
 
+# VPC & node identity overrides for enterprise projects where the 'default' VPC
+# or default Compute Engine service account is disabled by Org Policy.
+NETWORK="${NETWORK:-default}"
+SUBNETWORK="${SUBNETWORK:-}"
+NODE_SERVICE_ACCOUNT="${NODE_SERVICE_ACCOUNT:-}"
+# Set CREATE_CLOUD_NAT=false if your custom VPC already provides Cloud NAT egress.
+CREATE_CLOUD_NAT="${CREATE_CLOUD_NAT:-true}"
+case "${CREATE_CLOUD_NAT}" in
+true | false) ;;
+*)
+    echo "ERROR: CREATE_CLOUD_NAT must be 'true' or 'false', got '${CREATE_CLOUD_NAT}'." >&2
+    exit 1
+    ;;
+esac
+
 # Single-zone production mode (PROFILE=prod only):
 #   false (default) : regional 3-AZ HA (primary & replica strictly in different AZs)
 #   true            : regional HA control plane with all worker pools pinned to ${ZONE}
@@ -73,6 +88,8 @@ else
     SYSTEM_POOL="${SYSTEM_POOL:-default-pool}"
     SYSTEM_MACHINE_TYPE="${SYSTEM_MACHINE_TYPE:-e2-standard-2}"
     SYSTEM_DISK_TYPE="${SYSTEM_DISK_TYPE:-pd-balanced}"
+    # 100 GiB gives headroom for BACKUP_STAGING_SIZE (64Gi emptyDir) + COS/images.
+    SYSTEM_DISK_SIZE="${SYSTEM_DISK_SIZE:-100}"
     # Dedicated tainted C4 pool runs Valkey data pods exclusively.
     VALKEY_POOL="${VALKEY_POOL:-valkey-pool}"
     MACHINE_TYPE="${MACHINE_TYPE:-c4-standard-4}"

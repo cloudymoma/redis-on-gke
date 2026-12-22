@@ -164,10 +164,9 @@ target_pod="$(pick_primary_pod)"
 [ -n "${target_pod}" ] || { echo "ERROR: no primary pod found." >&2; exit 1; }
 target_node="$(kubectl get pod "${target_pod}" -n "${NAMESPACE}" -o jsonpath='{.spec.nodeName}')"
 keys_before="$(sum_primary_keys)"
-preload="false"
-if [ "${keys_before}" -lt 50000 ]; then
-    preload="true"
-fi
+# Always preload the dedicated `chaos:` keyspace (~0.1s for 50k keys) so GETs
+# measure realistic cache hits rather than cold misses on an unrelated prefix.
+preload="true"
 
 cfg_file="$(mktemp)"
 stress_log="$(mktemp)"
@@ -199,7 +198,7 @@ workload:
   concurrency: 64
   pipeline: 1
   read_ratio: 0.8
-  key_space: 100000
+  key_space: 50000
   key_prefix: "chaos:"
   key_distribution: uniform
   value_size: 256

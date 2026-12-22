@@ -17,13 +17,13 @@ usage() {
 }
 
 ensure_cloud_nat() {
-    echo "Ensuring Cloud Router '${ROUTER_NAME}' and Cloud NAT '${NAT_NAME}' in ${REGION} for private nodes..."
+    echo "Ensuring Cloud Router '${ROUTER_NAME}' and Cloud NAT '${NAT_NAME}' in ${REGION} (network: ${NETWORK}) for private nodes..."
     if ! gcloud compute routers describe "${ROUTER_NAME}" \
         --project "${PROJECT_ID}" --region "${REGION}" >/dev/null 2>&1; then
         gcloud compute routers create "${ROUTER_NAME}" \
             --project "${PROJECT_ID}" \
             --region "${REGION}" \
-            --network default
+            --network "${NETWORK}"
     fi
     if ! gcloud compute routers nats describe "${NAT_NAME}" \
         --project "${PROJECT_ID}" --region "${REGION}" --router "${ROUTER_NAME}" >/dev/null 2>&1; then
@@ -58,6 +58,7 @@ create)
     create_args=(
         --project "${PROJECT_ID}"
         "${LOCATION_FLAG}"
+        --network "${NETWORK}"
         --release-channel "${GKE_RELEASE_CHANNEL}"
         --enable-ip-alias
         --enable-dataplane-v2
@@ -69,6 +70,12 @@ create)
         --maintenance-window-end "${MAINT_WINDOW_END}"
         --maintenance-window-recurrence "${MAINT_WINDOW_RECURRENCE}"
     )
+    if [ -n "${SUBNETWORK}" ]; then
+        create_args+=(--subnetwork "${SUBNETWORK}")
+    fi
+    if [ -n "${NODE_SERVICE_ACCOUNT}" ]; then
+        create_args+=(--service-account "${NODE_SERVICE_ACCOUNT}")
+    fi
 
     if [ "${PROFILE}" = "prod" ]; then
         # Initial default-pool is the lightweight system pool (kube-dns, GMP,
@@ -77,7 +84,7 @@ create)
             --num-nodes "${SYSTEM_NUM_NODES}"
             --machine-type "${SYSTEM_MACHINE_TYPE}"
             --disk-type "${SYSTEM_DISK_TYPE}"
-            --disk-size 50
+            --disk-size "${SYSTEM_DISK_SIZE}"
             --enable-autoscaling
             --min-nodes "${SYSTEM_NUM_NODES}"
             --max-nodes "$((SYSTEM_NUM_NODES + 2))"
@@ -97,12 +104,14 @@ create)
 
     cred_args=(--project "${PROJECT_ID}" "${LOCATION_FLAG}")
     if [ "${PRIVATE_NODES}" = "true" ]; then
-        ensure_cloud_nat
+        if [ "${CREATE_CLOUD_NAT}" = "true" ]; then
+            ensure_cloud_nat
+        fi
         create_args+=(--enable-private-nodes --enable-dns-access)
         cred_args+=(--dns-endpoint)
     fi
 
-    echo "Creating GKE cluster '${CLUSTER_NAME}' in ${LOCATION} (profile: ${PROFILE}, single-zone: ${SINGLE_ZONE}, zones: ${NODE_LOCATIONS:-auto-3az}, channel: ${GKE_RELEASE_CHANNEL}, private-nodes: ${PRIVATE_NODES})..."
+    echo "Creating GKE cluster '${CLUSTER_NAME}' in ${LOCATION} (profile: ${PROFILE}, network: ${NETWORK}, single-zone: ${SINGLE_ZONE}, zones: ${NODE_LOCATIONS:-auto-3az}, channel: ${GKE_RELEASE_CHANNEL}, private-nodes: ${PRIVATE_NODES})..."
     gcloud container clusters create "${CLUSTER_NAME}" "${create_args[@]}"
 
     if [ "${PROFILE}" = "prod" ]; then
@@ -126,6 +135,9 @@ create)
         )
         if [ -n "${NODE_LOCATIONS}" ]; then
             pool_args+=(--node-locations "${NODE_LOCATIONS}")
+        fi
+        if [ -n "${NODE_SERVICE_ACCOUNT}" ]; then
+            pool_args+=(--service-account "${NODE_SERVICE_ACCOUNT}")
         fi
         echo "Creating dedicated tainted Valkey data pool '${VALKEY_POOL}' (${MACHINE_TYPE}, taint ${VALKEY_TAINT}, CA ${MIN_NODES}..${MAX_NODES}/zone)..."
         gcloud container node-pools create "${VALKEY_POOL}" "${pool_args[@]}"
@@ -169,16 +181,21 @@ stress-pool)
         echo "Creating node pool '${STRESS_POOL}': 1 x ${STRESS_MACHINE_TYPE} in ${ZONE}, taint ${STRESS_TAINT}..."
         # --node-locations pins one node total; without it a regional cluster
         # would provision --num-nodes per zone.
-        gcloud container node-pools create "${STRESS_POOL}" \
-            --project "${PROJECT_ID}" \
-            --cluster "${CLUSTER_NAME}" \
-            "${LOCATION_FLAG}" \
-            --node-locations "${ZONE}" \
-            --num-nodes 1 \
-            --machine-type "${STRESS_MACHINE_TYPE}" \
-            --disk-type "${DISK_TYPE}" \
-            --disk-size 50 \
+        stress_args=(
+            --project "${PROJECT_ID}"
+            --cluster "${CLUSTER_NAME}"
+            "${LOCATION_FLAG}"
+            --node-locations "${ZONE}"
+            --num-nodes 1
+            --machine-type "${STRESS_MACHINE_TYPE}"
+            --disk-type "${DISK_TYPE}"
+            --disk-size 50
             --node-taints "${STRESS_TAINT}"
+        )
+        if [ -n "${NODE_SERVICE_ACCOUNT}" ]; then
+            stress_args+=(--service-account "${NODE_SERVICE_ACCOUNT}")
+        fi
+        gcloud container node-pools create "${STRESS_POOL}" "${stress_args[@]}"
         ;;
     delete)
         gcloud container node-pools delete "${STRESS_POOL}" \
@@ -205,7 +222,7 @@ clean)
     echo "This destroys all workloads and non-Retain disks provisioned by it."
     gcloud container clusters delete "${CLUSTER_NAME}" \
         --project "${PROJECT_ID}" "${LOCATION_FLAG}"
-    if [ "${PRIVATE_NODES}" = "true" ]; then
+    if [ "${PRIVATE_NODES}" = "true" ] && [ "${CREATE_CLOUD_NAT}" = "true" ]; then
         cleanup_cloud_nat
     fi
     ;;

@@ -127,7 +127,9 @@ All defaults live in [bin/config.sh](bin/config.sh) and can be overridden via en
 | `PROFILE` | `prod` | `prod` (split system + tainted C4 `valkey-pool`) or `demo` (1× `e2-standard-4`) |
 | `SINGLE_ZONE` | `false` | `true` pins all `prod` worker pools into `${ZONE}` behind a regional HA control plane |
 | `TLS_ENABLED` | `false` | `true` enables end-to-end TLS using `TLS_SECRET_NAME` (`valkey-tls`) |
-| `MACHINE_TYPE` / `SYSTEM_MACHINE_TYPE` | `c4-standard-4` / `e2-standard-2` | Node machine types for `valkey-pool` and `default-pool` |
+| `NETWORK` / `SUBNETWORK` | `default` / *(auto)* | Custom/Shared VPC network and subnetwork (set `CREATE_CLOUD_NAT=false` if VPC already has Cloud NAT) |
+| `NODE_SERVICE_ACCOUNT` | *(GCE default)* | Optional least-privilege IAM Service Account for GKE nodes |
+| `MACHINE_TYPE` / `SYSTEM_MACHINE_TYPE` | `c4-standard-4` / `e2-standard-2` | Node machine types for `valkey-pool` and `default-pool` (`SYSTEM_DISK_SIZE=100` GiB) |
 | `NUM_NODES` / `MIN_NODES` / `MAX_NODES` | `2` / `2` / `6` per zone (`6` / `6` / `18` if `SINGLE_ZONE=true`) | `valkey-pool` initial size and Cluster Autoscaler bounds |
 
 ## Quickstart (Multi-AZ Production Cluster)
