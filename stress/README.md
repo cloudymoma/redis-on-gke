@@ -19,14 +19,25 @@ never suffers client-side CFS jitter. The Job pod carries the
 `app.kubernetes.io/part-of: valkey-client` label required by the cluster
 `NetworkPolicy`.
 
-> Note: the single stress node sits in `${ZONE}`, so traffic to shards in the
-> other two zones includes cross-zone RTT (realistic for a zonal app). Delete
-> the pool when done: `./bin/gke.sh stress-pool delete`.
+> Note: the single stress node sits in `${ZONE}`. In multi-AZ mode, traffic to
+> shards in the other two zones includes cross-zone RTT (realistic for a zonal
+> app); in `SINGLE_ZONE=true` mode, all Valkey pods and the stress node share
+> `${ZONE}` for same-AZ RTT. Delete the pool when done:
+> `./bin/gke.sh stress-pool delete`.
 
-`run.sh run` checks `kubectl` context alignment, creates a ConfigMap, launches
-the Job in `valkey` with `VALKEY_PASSWORD` and `SENTINEL_PASSWORD` injected
-from `valkey-secret`, streams logs (auto-reconnecting on long-test API stream
-timeouts), copies the report to `stress/reports/<timestamp>/`, and cleans up.
+`run.sh run` checks `kubectl` context alignment, creates an ephemeral ConfigMap,
+launches the Job in `valkey` with `VALKEY_PASSWORD` and `SENTINEL_PASSWORD`
+injected from `valkey-secret`, streams logs (auto-reconnecting on long-test API
+stream timeouts), copies the report to `stress/reports/<timestamp>/`, and cleans
+up. When `TLS_ENABLED=true` or TLS is active on the live target (`ValkeyCluster`,
+`valkey-sentinel`, or `valkey-standalone`), `run.sh run` automatically mounts
+**only** `ca.crt` from `valkey-tls` at `/tls/ca.crt` (never `tls.key`) and
+injects `tls: true` + `tls_ca_cert: /tls/ca.crt` into the ephemeral job
+ConfigMap without modifying your checked-in YAML file.
+
+For chaos failover and node-drain drills driven by this load generator, see
+`../bin/chaos.sh` (`make chaos-failover`, `make chaos-hard-failover`,
+`make chaos-drain`).
 
 ## Local use (standalone only)
 
@@ -46,7 +57,7 @@ See `config.yaml`; every field has a default. Key knobs:
 |---|---|
 | `target.mode`, `addrs`, `sentinel_master` | `cluster`, `standalone`, or `sentinel` |
 | `target.username`, `password_env`, `sentinel_username`, `sentinel_password_env` | ACL usernames & env var names for data & Sentinel passwords |
-| `target.tls`, `tls_ca_cert` | TLS + optional custom CA PEM path |
+| `target.tls`, `tls_ca_cert` | TLS + optional custom CA PEM path (auto-injected by `run.sh` when cluster TLS is active) |
 | `target.max_retries`, `read_only`, `route_by_latency` | Retry control (`-1` disables) and replica read routing |
 | `workload.concurrency` | Worker goroutines |
 | `workload.pipeline` | Commands per round trip; latency is recorded once per round trip |
@@ -58,7 +69,8 @@ See `config.yaml`; every field has a default. Key knobs:
 
 ## Report contents
 
-Summary tiles (including **Max fork** latency and detected **Failovers**),
+Summary tiles (including **Max fork** latency and detected **Failovers** across
+both Sentinel/Standalone `run_id` changes and Cluster primary-node swaps),
 config echo, throughput over time, latency percentiles over time, round-trip
 latency distribution, errors per interval and by class, per-node ops/s, keys,
 used/RSS memory, fragmentation ratio, max fork latency, replicas, clients, and
