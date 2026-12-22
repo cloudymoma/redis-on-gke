@@ -29,6 +29,14 @@ spec:
   networking:
     discovery:
       preferredEndpointType: Hostname
+    # tls:begin  rendered when TLS_ENABLED=true (cert-manager or BYO Secret)
+    tls:
+      certificates:
+        server:
+          secretName: __TLS_SECRET_NAME__
+      clientAuth:
+        mode: Disabled
+    # tls:end
 
   # Single Hyperdisk Balanced PVC per ValkeyNode (no separate nodeConf disk).
   # reclaimPolicy: Delete cleans up drained shard PVCs on scale-in to prevent
@@ -87,12 +95,23 @@ spec:
         value: "32768"
 
   # Placement guarantees:
+  # - Pool isolation: pinned to the dedicated tainted `valkey-pool` (prod) so
+  #   system/operator/backup pods never share C4 nodes with Valkey.
   # - Node axis: hard podAntiAffinity guarantees strictly 1 Valkey pod per node
   #   on any machine size, so scale-out pods stay Pending and trigger GKE Cluster
   #   Autoscaler cleanly instead of stacking onto occupied nodes.
-  # - Zone axis: every shard's primary and replica are strictly in DIFFERENT AZs
-  #   (0% single-AZ shard loss probability); primaries spread across all 3 AZs.
+  # - Zone axis: Required cross-AZ shard spread in multi-AZ mode (0% single-AZ
+  #   shard loss); Disabled in SINGLE_ZONE=true mode (per-node anti-affinity kept).
   scheduling:
+    # valkey-pool:begin
+    nodeSelector:
+      __VALKEY_NODE_LABEL_KEY__: __VALKEY_NODE_LABEL_VALUE__
+    tolerations:
+      - key: __VALKEY_TAINT_KEY__
+        operator: Equal
+        value: __VALKEY_TAINT_VALUE__
+        effect: NoSchedule
+    # valkey-pool:end
     affinity:
       podAntiAffinity:
         requiredDuringSchedulingIgnoredDuringExecution:
@@ -103,9 +122,9 @@ spec:
     zone:
       spread:
         shard:
-          mode: Required
+          mode: __SHARD_ZONE_SPREAD__
         primaries:
-          mode: Preferred
+          mode: __PRIMARY_ZONE_SPREAD__
         pods:
           mode: Disabled
 

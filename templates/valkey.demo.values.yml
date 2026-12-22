@@ -54,6 +54,14 @@ auth:
       permissions: "~* &* +@all"
       passwordKey: default
 
+tls:
+  enabled: __TLS_ENABLED__
+  existingSecret: "__TLS_EXISTING_SECRET__"
+  serverPublicKey: tls.crt
+  serverKey: tls.key
+  caPublicKey: ca.crt
+  requireClientCertificate: false
+
 metrics:
   enabled: true
   exporter:

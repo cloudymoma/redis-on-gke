@@ -96,6 +96,47 @@ run)
     mkdir -p "${dest}"
     cp "${config}" "${dest}/config.yaml"
 
+    # Auto-enable TLS in the ephemeral job ConfigMap when TLS_ENABLED=true or
+    # when the live ValkeyCluster has TLS configured (without editing the source file).
+    live_tls=""
+    if [ "${TLS_ENABLED}" = "true" ]; then
+        live_tls="true"
+    elif [ -n "$(kubectl get valkeycluster cluster -n "${NAMESPACE}" -o jsonpath='{.spec.networking.tls.certificates.server.secretName}' 2>/dev/null || true)" ]; then
+        live_tls="true"
+    elif kubectl get statefulset valkey-sentinel -n "${NAMESPACE}" -o jsonpath='{.spec.template.spec.volumes[*].name}' 2>/dev/null | grep -qE '(^|[[:space:]])([^[:space:]]*-)?tls([[:space:]]|$)'; then
+        live_tls="true"
+    elif kubectl get deployment valkey-standalone -n "${NAMESPACE}" -o jsonpath='{.spec.template.spec.volumes[*].name}' 2>/dev/null | grep -qE '(^|[[:space:]])([^[:space:]]*-)?tls([[:space:]]|$)'; then
+        live_tls="true"
+    fi
+    if [ "${live_tls}" = "true" ]; then
+        tmp_cfg="$(mktemp)"
+        awk '
+          /^target:[[:space:]]*(#.*)?$/ { in_target=1; print; next }
+          in_target && /^[^[:space:]#]/ {
+            if (!saw_tls) print "  tls: true"
+            if (!saw_ca)  print "  tls_ca_cert: /tls/ca.crt"
+            in_target=0
+          }
+          in_target && /^[[:space:]]+tls:[[:space:]]/ {
+            print "  tls: true"
+            saw_tls=1
+            next
+          }
+          in_target && /^[[:space:]]+tls_ca_cert:[[:space:]]/ {
+            saw_ca=1
+          }
+          { print }
+          END {
+            if (in_target) {
+              if (!saw_tls) print "  tls: true"
+              if (!saw_ca)  print "  tls_ca_cert: /tls/ca.crt"
+            }
+          }
+        ' "${dest}/config.yaml" >"${tmp_cfg}"
+        mv "${tmp_cfg}" "${dest}/config.yaml"
+        echo "NOTE: TLS active on target; enabled tls=true with /tls/ca.crt in job config."
+    fi
+
     logs_pid=""
     tail_pid=""
     cleanup() {
@@ -106,7 +147,7 @@ run)
     }
     trap cleanup EXIT
 
-    kubectl create configmap "${job}" --namespace "${NAMESPACE}" --from-file=config.yaml="${config}"
+    kubectl create configmap "${job}" --namespace "${NAMESPACE}" --from-file=config.yaml="${dest}/config.yaml"
     kubectl label configmap "${job}" --namespace "${NAMESPACE}" app=redis-stress
     sed -e "${placement_sed}" \
         -e "s|__STRESS_POOL__|${STRESS_POOL}|g" \
@@ -120,6 +161,7 @@ run)
         -e "s|__HOLD__|${HOLD_SECONDS}|g" \
         -e "s|__DEADLINE__|${DEADLINE_SECONDS}|g" \
         -e "s|__SECRET_NAME__|${VALKEY_SECRET_NAME}|g" \
+        -e "s|__TLS_SECRET_NAME__|${TLS_SECRET_NAME}|g" \
         -e "s|__CONFIGMAP__|${job}|g" \
         stress/k8s/job.yaml | kubectl apply -f -
 

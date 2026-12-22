@@ -8,8 +8,9 @@
 #   on production primaries), falling back to primary only if replicasPerShard=0.
 # - Verifies 16384/16384 hash slots are covered and runs `valkey-check-rdb` on
 #   every dump before upload.
-# - Avoids scheduling on Valkey nodes so staging I/O cannot disturb latency or
-#   trigger DiskPressure evictions on Valkey pods.
+# - Runs on system-pool (does not tolerate dedicated=valkey:NoSchedule) so
+#   staging I/O never disturbs C4 Valkey nodes or triggers DiskPressure evictions.
+# - Supports in-transit TLS automatically (mounts only ca.crt, never tls.key).
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -65,18 +66,27 @@ spec:
                   cpu: "1"
                   memory: 512Mi
               env:
+                - name: VALKEYCLI_USER
+                  value: "default"
                 - name: VALKEYCLI_AUTH
                   valueFrom:
                     secretKeyRef:
                       name: __SECRET_NAME__
                       key: default
                 - name: SEED_HOST
-                  value: "valkey-cluster.__NAMESPACE__.svc"
+                  value: "valkey-cluster.__NAMESPACE__.svc.cluster.local"
+                - name: VALKEY_TLS_ENABLED
+                  value: "__TLS_ENABLED__"
               command: ["/bin/sh", "-c"]
               args:
                 - |
                   set -eu
-                  nodes="$$(valkey-cli -h "$SEED_HOST" --no-auth-warning CLUSTER NODES)"
+                  tls_flags=""
+                  if [ "$VALKEY_TLS_ENABLED" = "true" ]; then
+                    tls_flags="--tls --cacert /tls/ca.crt"
+                  fi
+                  # shellcheck disable=SC2086
+                  nodes="$$(valkey-cli -h "$SEED_HOST" $tls_flags --no-auth-warning CLUSTER NODES)"
                   if [ -z "$nodes" ]; then
                     echo "ERROR: empty CLUSTER NODES response from $SEED_HOST" >&2
                     exit 1
@@ -148,7 +158,8 @@ spec:
                   printf '%s\n' "$targets" | while read -r idx role node_id host port slots; do
                     out="/backup/shard-${idx}.rdb"
                     echo "Dumping shard ${idx} (${slots} slots, master=${node_id}) from ${role} ${host}:${port}"
-                    valkey-cli -h "$host" -p "$port" --no-auth-warning --rdb "$out"
+                    # shellcheck disable=SC2086
+                    valkey-cli -h "$host" -p "$port" $tls_flags --no-auth-warning --rdb "$out"
                     rdb_log="/tmp/check-${idx}.log"
                     if ! valkey-check-rdb "$out" >"$rdb_log" 2>&1; then
                       tail -n 50 "$rdb_log" >&2
@@ -164,6 +175,11 @@ spec:
                   mountPath: /backup
                 - name: tmp
                   mountPath: /tmp
+                # tls:begin
+                - name: tls-ca
+                  mountPath: /tls
+                  readOnly: true
+                # tls:end
           containers:
             - name: upload
               image: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
@@ -227,3 +243,11 @@ spec:
             - name: tmp
               emptyDir:
                 sizeLimit: 256Mi
+            # tls:begin
+            - name: tls-ca
+              secret:
+                secretName: __TLS_SECRET_NAME__
+                items:
+                  - key: ca.crt
+                    path: ca.crt
+            # tls:end

@@ -116,13 +116,36 @@ func Build(meta Meta, cfg config.Config, client metrics.ClientResult, samples []
 	// Accumulate per-step keyspace deltas across consecutive successful samples
 	// with matching RunID so failovers or restarts (where counters reset to 0)
 	// never corrupt HitRatio with negative deltas, while counting observed
-	// RunID transitions as Failovers and recording max fork latency.
+	// RunID transitions (Sentinel/Standalone) and primary-node swaps (Cluster)
+	// as Failovers, and recording max fork latency.
+	type nodeWindow struct {
+		first time.Time
+		last  time.Time
+		role  string
+	}
+	var windows []nodeWindow
+	var earliest, latest time.Time
 	var hits, misses int64
 	for _, n := range r.Server {
 		var prev *sampler.ServerFields
+		var w nodeWindow
+		w.role = n.Role
 		for i := range n.Samples {
 			if n.Samples[i].Err != "" {
 				continue
+			}
+			at := n.Samples[i].At
+			if w.first.IsZero() || at.Before(w.first) {
+				w.first = at
+			}
+			if at.After(w.last) {
+				w.last = at
+			}
+			if earliest.IsZero() || at.Before(earliest) {
+				earliest = at
+			}
+			if at.After(latest) {
+				latest = at
 			}
 			curr := &n.Samples[i].Fields
 			if curr.LatestForkUsec > s.MaxForkMicros {
@@ -141,6 +164,36 @@ func Build(meta Meta, cfg config.Config, client metrics.ClientResult, samples []
 				}
 			}
 			prev = curr
+		}
+		if !w.first.IsZero() {
+			windows = append(windows, w)
+		}
+	}
+	// In cluster mode, a shard failover replaces one primary NodeID with its
+	// promoted replica's NodeID (rather than changing RunID on the same Addr).
+	// Count min(disappeared, newlyAppeared) primaries so scale-out alone is not
+	// miscounted as a failover.
+	if cfg.Target.Mode == config.ModeCluster && len(windows) > 1 && !earliest.IsZero() {
+		slack := cfg.Metrics.ServerInterval / 2
+		if slack <= 0 {
+			slack = time.Second
+		}
+		var disappeared, appeared int
+		for _, w := range windows {
+			if w.role != "" && w.role != "master" {
+				continue
+			}
+			if w.first.After(earliest.Add(slack)) {
+				appeared++
+			}
+			if w.last.Before(latest.Add(-slack)) {
+				disappeared++
+			}
+		}
+		if disappeared < appeared {
+			s.Failovers += disappeared
+		} else {
+			s.Failovers += appeared
 		}
 	}
 	if hits+misses > 0 {

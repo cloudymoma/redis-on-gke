@@ -1,15 +1,25 @@
 # Valkey on GKE — official valkey-io/valkey-operator + bare-metal GKE tuning.
 # Default topology is Valkey Cluster (sharded). See README.md.
 
-.PHONY: all gke operator cluster sentinel demo scale verify-topology alerts \
-        status password backup-setup backup-deploy backup-run clean-valkey \
-        destroy-cluster clean demo-all demo-gke stress-pool stress-build stress-run
+.PHONY: all gke tls-install tls-setup operator cluster sentinel demo scale \
+        verify-topology alerts status password backup-setup backup-deploy \
+        backup-run backup-restore chaos-failover chaos-hard-failover chaos-drain \
+        clean-valkey destroy-cluster clean demo-all demo-gke \
+        stress-pool stress-build stress-run
 
-# One-shot production: regional C4 GKE (Dataplane V2 + kernel tuning + CA) + operator + Valkey Cluster
+# One-shot production: GKE (system pool + tainted C4 valkey-pool) + operator + Valkey Cluster
+# Supports SINGLE_ZONE=true (single-AZ low-latency prod) and TLS_ENABLED=true (after make tls-install tls-setup).
 all: gke operator cluster
 
 gke:
 	./bin/gke.sh create
+
+# Optional cert-manager TLS PKI (for TLS_ENABLED=true)
+tls-install:
+	./bin/tls.sh install
+
+tls-setup:
+	./bin/tls.sh setup
 
 # One-shot demo: single-zone E2 GKE + standalone Valkey
 demo-all: demo-gke demo
@@ -53,6 +63,20 @@ backup-deploy:
 
 backup-run:
 	./bin/backup.sh run
+
+# usage: make backup-restore PREFIX=gs://<bucket>/<timestamp>
+backup-restore:
+	./bin/backup.sh restore "$(PREFIX)" --apply
+
+# Chaos verification drills under live open-loop load
+chaos-failover:
+	./bin/chaos.sh failover
+
+chaos-hard-failover:
+	./bin/chaos.sh failover --hard
+
+chaos-drain:
+	./bin/chaos.sh drain
 
 clean-valkey:
 	./bin/valkey.sh clean

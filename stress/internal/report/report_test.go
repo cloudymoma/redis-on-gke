@@ -144,3 +144,38 @@ func TestHitRatioIgnoresFailedSamples(t *testing.T) {
 		t.Errorf("hit ratio = %v, want 0.9 from the two valid samples", r.Summary.HitRatio)
 	}
 }
+
+func TestClusterPrimarySwapCountsFailoverNotScaleOut(t *testing.T) {
+	t0 := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	cfg := config.Default()
+	cfg.Target.Mode = config.ModeCluster
+	cfg.Metrics.ServerInterval = 2 * time.Second
+	meta := Meta{Start: t0, End: t0.Add(10 * time.Second), DurationS: 10}
+
+	// Failover: shard-0 swaps from 0-0 to 0-1 mid-run -> failovers = 1.
+	failoverSamples := []sampler.Sample{
+		{At: t0, NodeID: "0-0:6379", Addr: "0-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r00"}},
+		{At: t0, NodeID: "1-0:6379", Addr: "1-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r10"}},
+		{At: t0.Add(4 * time.Second), NodeID: "0-0:6379", Addr: "0-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r00"}},
+		{At: t0.Add(4 * time.Second), NodeID: "1-0:6379", Addr: "1-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r10"}},
+		{At: t0.Add(8 * time.Second), NodeID: "0-1:6379", Addr: "0-1:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r01"}},
+		{At: t0.Add(8 * time.Second), NodeID: "1-0:6379", Addr: "1-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r10"}},
+	}
+	r := Build(meta, cfg, metrics.ClientResult{}, failoverSamples)
+	if r.Summary.Failovers != 1 {
+		t.Fatalf("cluster failover count = %d, want 1", r.Summary.Failovers)
+	}
+
+	// Pure scale-out: new primary 2-0 appears while 0-0 and 1-0 stay -> failovers = 0.
+	scaleSamples := []sampler.Sample{
+		{At: t0, NodeID: "0-0:6379", Addr: "0-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r00"}},
+		{At: t0, NodeID: "1-0:6379", Addr: "1-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r10"}},
+		{At: t0.Add(8 * time.Second), NodeID: "0-0:6379", Addr: "0-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r00"}},
+		{At: t0.Add(8 * time.Second), NodeID: "1-0:6379", Addr: "1-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r10"}},
+		{At: t0.Add(8 * time.Second), NodeID: "2-0:6379", Addr: "2-0:6379", Fields: sampler.ServerFields{Role: "master", RunID: "r20"}},
+	}
+	rs := Build(meta, cfg, metrics.ClientResult{}, scaleSamples)
+	if rs.Summary.Failovers != 0 {
+		t.Fatalf("cluster scale-out failover count = %d, want 0", rs.Summary.Failovers)
+	}
+}

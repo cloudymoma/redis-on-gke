@@ -2,17 +2,38 @@
 # shellcheck disable=SC2034 # shared config sourced by bin/*.sh and stress/run.sh
 # Shared configuration for all scripts. Override any value via environment
 # variables, e.g. REGION=europe-west1 ./bin/gke.sh create
+#                 SINGLE_ZONE=true ./bin/gke.sh create
+#                 TLS_ENABLED=true ./bin/valkey.sh deploy cluster
 
 PROJECT_ID="${PROJECT_ID:-${GOOGLE_CLOUD_PROJECT:-$(gcloud config get-value project 2>/dev/null)}}"
 REGION="${REGION:-us-central1}"
 ZONE="${ZONE:-${REGION}-a}"
+
+# Single-zone production mode (PROFILE=prod only):
+#   false (default) : regional 3-AZ HA (primary & replica strictly in different AZs)
+#   true            : regional HA control plane with all worker pools pinned to ${ZONE}
+#                     (ultra-low same-AZ RTT & $0 cross-AZ traffic; 1 pod/node kept)
+SINGLE_ZONE="${SINGLE_ZONE:-false}"
+case "${SINGLE_ZONE}" in
+true | false) ;;
+*)
+    echo "ERROR: SINGLE_ZONE must be 'true' or 'false', got '${SINGLE_ZONE}'." >&2
+    exit 1
+    ;;
+esac
+
 # Optional comma-separated zones for regional clusters (e.g. us-central1-a,us-central1-b,us-central1-c
-# to avoid zones without C4 capacity). Leave empty to let GKE select 3 zones.
-NODE_LOCATIONS="${NODE_LOCATIONS:-}"
+# to avoid zones without C4 capacity). Defaults to ${ZONE} when SINGLE_ZONE=true.
+if [ "${SINGLE_ZONE}" = "true" ]; then
+    NODE_LOCATIONS="${NODE_LOCATIONS:-${ZONE}}"
+else
+    NODE_LOCATIONS="${NODE_LOCATIONS:-}"
+fi
 
 # Deployment profile (export PROFILE=demo for every command that targets the
 # demo cluster: create, status, scale, clean):
-#   prod (default) : regional (3 zones, CA 2..6 nodes/zone), c4-standard-4, hyperdisk-balanced
+#   prod (default) : regional control plane, dedicated system pool (e2) + tainted
+#                    Valkey data pool (c4-standard-4, hyperdisk-balanced, CA)
 #   demo           : single-zone, e2-standard-4, pd-balanced (low cost, functional testing)
 PROFILE="${PROFILE:-prod}"
 
@@ -28,6 +49,11 @@ if [ "${PROFILE}" = "demo" ]; then
     CLUSTER_NAME="${CLUSTER_NAME:-valkey-demo}"
     LOCATION="${ZONE}"
     LOCATION_FLAG="--zone=${ZONE}"
+    SYSTEM_POOL="${SYSTEM_POOL:-default-pool}"
+    SYSTEM_MACHINE_TYPE="${SYSTEM_MACHINE_TYPE:-e2-standard-4}"
+    SYSTEM_DISK_TYPE="${SYSTEM_DISK_TYPE:-pd-balanced}"
+    SYSTEM_NUM_NODES="${SYSTEM_NUM_NODES:-1}"
+    VALKEY_POOL="${VALKEY_POOL:-default-pool}"
     MACHINE_TYPE="${MACHINE_TYPE:-e2-standard-4}"
     DISK_TYPE="${DISK_TYPE:-pd-balanced}"
     NUM_NODES="${NUM_NODES:-1}"
@@ -42,11 +68,26 @@ else
     CLUSTER_NAME="${CLUSTER_NAME:-valkey-gke}"
     LOCATION="${REGION}"
     LOCATION_FLAG="--region=${REGION}"
+    # Lightweight system pool runs kube-dns, GMP, valkey-operator, cert-manager,
+    # Sentinel quorum pods, and backup/restore Jobs without occupying C4 nodes.
+    SYSTEM_POOL="${SYSTEM_POOL:-default-pool}"
+    SYSTEM_MACHINE_TYPE="${SYSTEM_MACHINE_TYPE:-e2-standard-2}"
+    SYSTEM_DISK_TYPE="${SYSTEM_DISK_TYPE:-pd-balanced}"
+    # Dedicated tainted C4 pool runs Valkey data pods exclusively.
+    VALKEY_POOL="${VALKEY_POOL:-valkey-pool}"
     MACHINE_TYPE="${MACHINE_TYPE:-c4-standard-4}"
     DISK_TYPE="${DISK_TYPE:-hyperdisk-balanced}"
-    NUM_NODES="${NUM_NODES:-2}" # per zone (regional = 3 zones, 6 nodes initial)
-    MIN_NODES="${MIN_NODES:-2}" # per zone Cluster Autoscaler floor
-    MAX_NODES="${MAX_NODES:-6}" # per zone Cluster Autoscaler ceiling (18 nodes = up to 9 shards)
+    if [ "${SINGLE_ZONE}" = "true" ]; then
+        SYSTEM_NUM_NODES="${SYSTEM_NUM_NODES:-2}" # total in ${ZONE}
+        NUM_NODES="${NUM_NODES:-6}"               # total in ${ZONE} (3 shards x 2 pods)
+        MIN_NODES="${MIN_NODES:-6}"               # CA floor in ${ZONE}
+        MAX_NODES="${MAX_NODES:-18}"              # CA ceiling in ${ZONE} (up to 9 shards)
+    else
+        SYSTEM_NUM_NODES="${SYSTEM_NUM_NODES:-1}" # per zone (3 zones = 3 system nodes)
+        NUM_NODES="${NUM_NODES:-2}"               # per zone (3 zones = 6 C4 nodes)
+        MIN_NODES="${MIN_NODES:-2}"               # per zone CA floor
+        MAX_NODES="${MAX_NODES:-6}"               # per zone CA ceiling (18 nodes = up to 9 shards)
+    fi
     PRIVATE_NODES="${PRIVATE_NODES:-true}"
     OPERATOR_REPLICAS="${OPERATOR_REPLICAS:-2}"
     OPERATOR_PDB="${OPERATOR_PDB:-true}"
@@ -54,10 +95,14 @@ else
     STRESS_MEMORY="${STRESS_MEMORY:-2Gi}"
 fi
 
-# Node pools. gke.sh create makes VALKEY_POOL; gke.sh stress-pool create adds a
-# single tainted node in ${ZONE} so the stress load generator never shares CPU
-# with a Valkey pod (and Valkey pods never land on it).
-VALKEY_POOL="${VALKEY_POOL:-default-pool}"
+# Dedicated Valkey data pool placement labels & taint (applied on prod profile).
+VALKEY_NODE_LABEL_KEY="${VALKEY_NODE_LABEL_KEY:-workload}"
+VALKEY_NODE_LABEL_VALUE="${VALKEY_NODE_LABEL_VALUE:-valkey}"
+VALKEY_TAINT_KEY="${VALKEY_TAINT_KEY:-dedicated}"
+VALKEY_TAINT_VALUE="${VALKEY_TAINT_VALUE:-valkey}"
+VALKEY_TAINT="${VALKEY_TAINT_KEY}=${VALKEY_TAINT_VALUE}:NoSchedule"
+
+# Dedicated load-generator pool (gke.sh stress-pool create).
 STRESS_POOL="${STRESS_POOL:-valkey-stress}"
 STRESS_MACHINE_TYPE="${STRESS_MACHINE_TYPE:-${MACHINE_TYPE}}"
 STRESS_TAINT_KEY="${STRESS_TAINT_KEY:-dedicated}"
@@ -81,15 +126,33 @@ VALKEY_ALPINE_IMAGE="${VALKEY_ALPINE_IMAGE:-valkey/valkey:${VALKEY_TAG}-alpine}"
 EXPORTER_TAG="${EXPORTER_TAG:-v1.88.0}"
 EXPORTER_IMAGE="${EXPORTER_IMAGE:-ghcr.io/oliver006/redis_exporter:${EXPORTER_TAG}}"
 
+# Configurable in-transit TLS (backed by cert-manager via bin/tls.sh or a BYO
+# Kubernetes Secret containing ca.crt, tls.crt, and tls.key).
+TLS_ENABLED="${TLS_ENABLED:-false}"
+case "${TLS_ENABLED}" in
+true | false) ;;
+*)
+    echo "ERROR: TLS_ENABLED must be 'true' or 'false', got '${TLS_ENABLED}'." >&2
+    exit 1
+    ;;
+esac
+TLS_SECRET_NAME="${TLS_SECRET_NAME:-valkey-tls}"
+CERT_MANAGER_CHART="${CERT_MANAGER_CHART:-oci://quay.io/jetstack/charts/cert-manager}"
+CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"
+CERT_MANAGER_NAMESPACE="${CERT_MANAGER_NAMESPACE:-cert-manager}"
+
 # Kubernetes namespaces and secrets.
 NAMESPACE="${NAMESPACE:-valkey}"
 OPERATOR_NAMESPACE="${OPERATOR_NAMESPACE:-valkey-operator-system}"
 VALKEY_SECRET_NAME="${VALKEY_SECRET_NAME:-valkey-secret}"
 
-# Backups (GCS via Workload Identity).
+# Backups & restore (GCS via Workload Identity: separate write-only backup and
+# read-only restore service accounts).
 GCS_BUCKET="${GCS_BUCKET:-${PROJECT_ID}-valkey-backups}"
 BACKUP_GSA_NAME="${BACKUP_GSA_NAME:-valkey-backup}"
 BACKUP_KSA_NAME="${BACKUP_KSA_NAME:-valkey-backup}"
+BACKUP_RESTORE_GSA_NAME="${BACKUP_RESTORE_GSA_NAME:-valkey-restore}"
+BACKUP_RESTORE_KSA_NAME="${BACKUP_RESTORE_KSA_NAME:-valkey-restore}"
 BACKUP_STAGING_SIZE="${BACKUP_STAGING_SIZE:-64Gi}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-30}"
 

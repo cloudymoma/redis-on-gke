@@ -87,6 +87,9 @@ spec:
               readOnly: true
             - name: out
               mountPath: /out
+            - name: tls-ca
+              mountPath: /tls
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -94,3 +97,12 @@ spec:
         - name: out
           emptyDir:
             sizeLimit: 1Gi
+        # Mount only ca.crt (never tls.key) when TLS Secret exists; optional so
+        # plaintext clusters without a TLS Secret work unchanged.
+        - name: tls-ca
+          secret:
+            secretName: __TLS_SECRET_NAME__
+            optional: true
+            items:
+              - key: ca.crt
+                path: ca.crt

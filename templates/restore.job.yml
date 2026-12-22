@@ -1,0 +1,220 @@
+# One-shot cluster-aware RDB restore Job from GCS into a live ValkeyCluster.
+# Placeholders (__X__) are rendered by bin/backup.sh restore <prefix> --apply.
+#
+# Properties:
+# - Uses dedicated read-only Workload Identity KSA (`valkey-restore`,
+#   roles/storage.objectViewer) so `valkey-backup` stays strictly write-only.
+# - Validates every downloaded shard-*.rdb with `valkey-check-rdb` BEFORE
+#   writing a single key into the live cluster.
+# - Replays each RDB via an ephemeral local valkey-server + `valkey-cli --cluster
+#   import --cluster-copy --cluster-replace`, preserving all Valkey data types
+#   and TTLs across ANY target shard count (both plaintext and TLS).
+# - Runs on system-pool (never occupies tainted C4 Valkey nodes).
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: __NAMESPACE__
+  labels:
+    app.kubernetes.io/name: valkey-restore
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 1800
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: valkey-restore
+        app.kubernetes.io/part-of: valkey-client
+    spec:
+      serviceAccountName: __RESTORE_KSA_NAME__
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: download
+          image: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          env:
+            - name: CLOUDSDK_CONFIG
+              value: /tmp/gcloud
+            - name: HOME
+              value: /tmp
+            - name: GCS_PREFIX
+              value: "__GCS_PREFIX__"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              echo "Downloading backup from ${GCS_PREFIX}/ ..."
+              gcloud storage cp "${GCS_PREFIX}/*.rdb" "${GCS_PREFIX}/manifest.txt" /restore/
+              ls -lh /restore
+          volumeMounts:
+            - name: restore
+              mountPath: /restore
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: replay
+          image: __VALKEY_ALPINE_IMAGE__
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          env:
+            - name: VALKEYCLI_USER
+              value: "default"
+            - name: VALKEYCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: __SECRET_NAME__
+                  key: default
+            - name: SEED_HOST
+              value: "valkey-cluster.__NAMESPACE__.svc.cluster.local"
+            - name: VALKEY_TLS_ENABLED
+              value: "__TLS_ENABLED__"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              tls_cli=""
+              if [ "$VALKEY_TLS_ENABLED" = "true" ]; then
+                tls_cli="--tls --cacert /tls/ca.crt"
+              fi
+
+              echo "=== Step 1: Validate all RDB files before modifying live cluster ==="
+              count=0
+              for f in /restore/*.rdb; do
+                [ -f "$f" ] || { echo "ERROR: no .rdb files found in /restore" >&2; exit 1; }
+                count=$((count + 1))
+                rdb_log="/tmp/check-${count}.log"
+                if ! valkey-check-rdb "$f" >"$rdb_log" 2>&1; then
+                  tail -n 50 "$rdb_log" >&2
+                  exit 1
+                fi
+                echo "Verified $(basename "$f"): $(grep -E 'Checksum OK|keys read' "$rdb_log" | tr '\n' ' ')"
+                rm -f "$rdb_log"
+              done
+              echo "Validated ${count} RDB shard file(s)."
+
+              echo "=== Step 2: Verify target cluster connectivity ==="
+              # shellcheck disable=SC2086
+              valkey-cli -h "$SEED_HOST" -p 6379 $tls_cli --no-auth-warning PING
+
+              echo "=== Step 3: Replay each RDB into live ValkeyCluster ==="
+              total_source_keys=0
+              for f in /restore/*.rdb; do
+                base="$$(basename "$f")"
+                rm -f /tmp/local.pid /tmp/local.log
+                if [ "$VALKEY_TLS_ENABLED" = "true" ]; then
+                  # valkey-cli --cluster import talks plaintext to --cluster-from
+                  # (127.0.0.1:6399) while local valkey-server speaks TLS on
+                  # outbound MIGRATE calls to the target cluster (--tls-cluster yes).
+                  valkey-server \
+                    --dir /restore --dbfilename "$base" \
+                    --bind 127.0.0.1 --port 6399 --tls-port 6400 \
+                    --tls-cluster yes \
+                    --tls-cert-file /tls/tls.crt \
+                    --tls-key-file /tls/tls.key \
+                    --tls-ca-cert-file /tls/ca.crt \
+                    --tls-auth-clients no \
+                    --save "" --appendonly no --protected-mode no \
+                    --requirepass "$VALKEYCLI_AUTH" \
+                    --daemonize yes --pidfile /tmp/local.pid --logfile /tmp/local.log
+                else
+                  valkey-server \
+                    --dir /restore --dbfilename "$base" \
+                    --bind 127.0.0.1 --port 6399 \
+                    --save "" --appendonly no --protected-mode no \
+                    --requirepass "$VALKEYCLI_AUTH" \
+                    --daemonize yes --pidfile /tmp/local.pid --logfile /tmp/local.log
+                fi
+
+                # Wait for local valkey-server to finish loading RDB into memory.
+                ready=0
+                for _ in $$(seq 1 120); do
+                  if valkey-cli -h 127.0.0.1 -p 6399 --no-auth-warning PING 2>/dev/null | grep -qx PONG; then
+                    ready=1
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ "$ready" -ne 1 ]; then
+                  echo "ERROR: local valkey-server failed to load ${base}" >&2
+                  cat /tmp/local.log >&2 || true
+                  exit 1
+                fi
+
+                k="$$(valkey-cli -h 127.0.0.1 -p 6399 --no-auth-warning DBSIZE | tr -dc '0-9')"
+                total_source_keys=$((total_source_keys + k))
+                echo "Importing ${base} (${k} keys) into ${SEED_HOST}:6379 ..."
+
+                if [ "$k" -gt 0 ]; then
+                  # shellcheck disable=SC2086
+                  valkey-cli $tls_cli --no-auth-warning \
+                    --cluster import "${SEED_HOST}:6379" \
+                    --cluster-from 127.0.0.1:6399 \
+                    --cluster-from-user default \
+                    --cluster-from-pass "$VALKEYCLI_AUTH" \
+                    --cluster-copy \
+                    --cluster-replace >/tmp/import.log 2>&1 || {
+                      tail -n 50 /tmp/import.log >&2
+                      cat /tmp/local.log >&2 || true
+                      exit 1
+                    }
+                  tail -n 5 /tmp/import.log
+                  rm -f /tmp/import.log
+                fi
+
+                valkey-cli -h 127.0.0.1 -p 6399 --no-auth-warning SHUTDOWN NOSAVE >/dev/null 2>&1 || true
+                sleep 1
+              done
+
+              echo "=== Restore complete: replayed ${total_source_keys} keys across ${count} RDB shard(s) ==="
+          volumeMounts:
+            - name: restore
+              mountPath: /restore
+            - name: tmp
+              mountPath: /tmp
+            # tls:begin
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            # tls:end
+      volumes:
+        - name: restore
+          emptyDir:
+            sizeLimit: __BACKUP_STAGING_SIZE__
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        # tls:begin
+        - name: tls
+          secret:
+            secretName: __TLS_SECRET_NAME__
+        # tls:end

@@ -76,6 +76,26 @@ podDisruptionBudget:
   enabled: true
   maxUnavailable: 1
 
+# Optional in-transit TLS (enabled via TLS_ENABLED=true ./bin/valkey.sh deploy sentinel).
+tls:
+  enabled: __TLS_ENABLED__
+  existingSecret: "__TLS_EXISTING_SECRET__"
+  serverPublicKey: tls.crt
+  serverKey: tls.key
+  caPublicKey: ca.crt
+  requireClientCertificate: false
+
+# Pin the 3 heavy Valkey data pods onto the dedicated tainted valkey-pool (prod).
+# valkey-pool:begin
+nodeSelector:
+  __VALKEY_NODE_LABEL_KEY__: __VALKEY_NODE_LABEL_VALUE__
+tolerations:
+  - key: __VALKEY_TAINT_KEY__
+    operator: Equal
+    value: __VALKEY_TAINT_VALUE__
+    effect: NoSchedule
+# valkey-pool:end
+
 # Hard anti-affinity per node + zone spread for Valkey data pods.
 affinity:
   podAntiAffinity:
@@ -118,6 +138,10 @@ sentinel:
   podDisruptionBudget:
     enabled: true
     minAvailable: 2
+  # Keep lightweight Sentinel quorum pods on system-pool (do NOT inherit
+  # top-level valkey-pool nodeSelector/tolerations so they never occupy C4 nodes).
+  nodeSelector: {}
+  tolerations: []
   affinity:
     podAntiAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:

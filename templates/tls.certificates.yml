@@ -1,0 +1,95 @@
+# cert-manager PKI for Valkey in-transit TLS (self-signed CA -> leaf Certificate).
+# Produces Secret `__TLS_SECRET_NAME__` with `ca.crt`, `tls.crt`, and `tls.key`,
+# matching both official `valkey-operator` (ValkeyCluster) and `valkey/valkey`
+# Helm chart (Sentinel & Demo) expectations, with automatic 30-day renewal.
+#
+# Placeholders (__X__) are rendered by bin/tls.sh setup.
+# For corporate PKI / Google Cloud CAS, skip this template and create Secret
+# `__TLS_SECRET_NAME__` directly with keys `ca.crt`, `tls.crt`, and `tls.key`.
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: valkey-selfsigned-issuer
+  namespace: __NAMESPACE__
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: valkey-ca
+  namespace: __NAMESPACE__
+spec:
+  isCA: true
+  commonName: valkey-ca.__NAMESPACE__.svc.cluster.local
+  secretName: valkey-ca-secret
+  duration: 43800h # 5 years
+  renewBefore: 8760h # 1 year
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: valkey-selfsigned-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: valkey-ca-issuer
+  namespace: __NAMESPACE__
+spec:
+  ca:
+    secretName: valkey-ca-secret
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: valkey-tls
+  namespace: __NAMESPACE__
+spec:
+  secretName: __TLS_SECRET_NAME__
+  duration: 2160h # 90 days
+  renewBefore: 720h # 30 days (live-reloaded by valkey-operator without restarts)
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+  commonName: valkey-cluster.__NAMESPACE__.svc.cluster.local
+  dnsNames:
+    # ValkeyCluster (official valkey-operator)
+    - valkey-cluster
+    - valkey-cluster.__NAMESPACE__
+    - valkey-cluster.__NAMESPACE__.svc
+    - valkey-cluster.__NAMESPACE__.svc.cluster.local
+    - "*.valkey-cluster.__NAMESPACE__.svc"
+    - "*.valkey-cluster.__NAMESPACE__.svc.cluster.local"
+    # Valkey Sentinel HA (official valkey/valkey Helm chart)
+    - valkey-sentinel
+    - valkey-sentinel.__NAMESPACE__.svc
+    - valkey-sentinel.__NAMESPACE__.svc.cluster.local
+    - valkey-sentinel-read
+    - valkey-sentinel-read.__NAMESPACE__.svc
+    - valkey-sentinel-read.__NAMESPACE__.svc.cluster.local
+    - "*.valkey-sentinel-headless.__NAMESPACE__.svc.cluster.local"
+    - valkey-sentinel-sentinel
+    - valkey-sentinel-sentinel.__NAMESPACE__.svc
+    - valkey-sentinel-sentinel.__NAMESPACE__.svc.cluster.local
+    - "*.valkey-sentinel-sentinel-hl.__NAMESPACE__.svc.cluster.local"
+    # Standalone demo
+    - valkey-standalone
+    - valkey-standalone.__NAMESPACE__.svc
+    - valkey-standalone.__NAMESPACE__.svc.cluster.local
+    # Local pod / exporter / kubectl exec loopback verification
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+    - "::1"
+  issuerRef:
+    name: valkey-ca-issuer
+    kind: Issuer
+    group: cert-manager.io

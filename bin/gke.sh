@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GKE cluster lifecycle: create [demo] | scale <num-nodes-per-zone> [--yes] | stress-pool <create|delete> | status | clean
+# GKE cluster lifecycle: create [demo] | scale <num-nodes> [--yes] | stress-pool <create|delete> | status | clean
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -12,6 +12,7 @@ usage() {
     echo "Usage: $0 {create [demo]|scale <num-nodes> [--yes]|stress-pool <create|delete>|status|clean}"
     echo "  'create demo' is shorthand for PROFILE=demo; export PROFILE=demo for"
     echo "  scale/status/clean against the demo cluster."
+    echo "  Export SINGLE_ZONE=true to pin all prod pools into ${ZONE} (regional HA control plane)."
     exit 1
 }
 
@@ -58,10 +59,6 @@ create)
         --project "${PROJECT_ID}"
         "${LOCATION_FLAG}"
         --release-channel "${GKE_RELEASE_CHANNEL}"
-        --num-nodes "${NUM_NODES}"
-        --machine-type "${MACHINE_TYPE}"
-        --disk-type "${DISK_TYPE}"
-        --disk-size 100
         --enable-ip-alias
         --enable-dataplane-v2
         --enable-managed-prometheus
@@ -74,16 +71,28 @@ create)
     )
 
     if [ "${PROFILE}" = "prod" ]; then
+        # Initial default-pool is the lightweight system pool (kube-dns, GMP,
+        # valkey-operator, cert-manager, Sentinel quorum, backup/restore Jobs).
         create_args+=(
-            --system-config-from-file templates/gke.node-system-config.yml
+            --num-nodes "${SYSTEM_NUM_NODES}"
+            --machine-type "${SYSTEM_MACHINE_TYPE}"
+            --disk-type "${SYSTEM_DISK_TYPE}"
+            --disk-size 50
             --enable-autoscaling
-            --min-nodes "${MIN_NODES}"
-            --max-nodes "${MAX_NODES}"
+            --min-nodes "${SYSTEM_NUM_NODES}"
+            --max-nodes "$((SYSTEM_NUM_NODES + 2))"
             --location-policy BALANCED
         )
         if [ -n "${NODE_LOCATIONS}" ]; then
             create_args+=(--node-locations "${NODE_LOCATIONS}")
         fi
+    else
+        create_args+=(
+            --num-nodes "${NUM_NODES}"
+            --machine-type "${MACHINE_TYPE}"
+            --disk-type "${DISK_TYPE}"
+            --disk-size 100
+        )
     fi
 
     cred_args=(--project "${PROJECT_ID}" "${LOCATION_FLAG}")
@@ -93,8 +102,35 @@ create)
         cred_args+=(--dns-endpoint)
     fi
 
-    echo "Creating GKE cluster '${CLUSTER_NAME}' in ${LOCATION} (profile: ${PROFILE}, machine: ${MACHINE_TYPE}, channel: ${GKE_RELEASE_CHANNEL}, private-nodes: ${PRIVATE_NODES})..."
+    echo "Creating GKE cluster '${CLUSTER_NAME}' in ${LOCATION} (profile: ${PROFILE}, single-zone: ${SINGLE_ZONE}, zones: ${NODE_LOCATIONS:-auto-3az}, channel: ${GKE_RELEASE_CHANNEL}, private-nodes: ${PRIVATE_NODES})..."
     gcloud container clusters create "${CLUSTER_NAME}" "${create_args[@]}"
+
+    if [ "${PROFILE}" = "prod" ]; then
+        pool_args=(
+            --project "${PROJECT_ID}"
+            "${LOCATION_FLAG}"
+            --cluster "${CLUSTER_NAME}"
+            --num-nodes "${NUM_NODES}"
+            --machine-type "${MACHINE_TYPE}"
+            --disk-type "${DISK_TYPE}"
+            --disk-size 100
+            --system-config-from-file templates/gke.node-system-config.yml
+            --node-labels "${VALKEY_NODE_LABEL_KEY}=${VALKEY_NODE_LABEL_VALUE}"
+            --node-taints "${VALKEY_TAINT}"
+            --enable-autoscaling
+            --min-nodes "${MIN_NODES}"
+            --max-nodes "${MAX_NODES}"
+            --location-policy BALANCED
+            --max-surge-upgrade 1
+            --max-unavailable-upgrade 0
+        )
+        if [ -n "${NODE_LOCATIONS}" ]; then
+            pool_args+=(--node-locations "${NODE_LOCATIONS}")
+        fi
+        echo "Creating dedicated tainted Valkey data pool '${VALKEY_POOL}' (${MACHINE_TYPE}, taint ${VALKEY_TAINT}, CA ${MIN_NODES}..${MAX_NODES}/zone)..."
+        gcloud container node-pools create "${VALKEY_POOL}" "${pool_args[@]}"
+    fi
+
     gcloud container clusters get-credentials "${CLUSTER_NAME}" "${cred_args[@]}"
 
     kubectl apply -f templates/storageclass.hyperdisk-retain.yml
@@ -112,8 +148,8 @@ scale)
         --project "${PROJECT_ID}" --cluster "${CLUSTER_NAME}" "${LOCATION_FLAG}" \
         --format='value(initialNodeCount)' 2>/dev/null || echo 0)"
     if [ "${target}" -lt "${cur_per_zone:-0}" ] && [ "${3:-}" != "--yes" ]; then
-        echo "WARNING: Manual GKE node-pool shrink (${cur_per_zone} -> ${target} per zone) deletes" >&2
-        echo "arbitrary nodes concurrently across zones and can evict active Valkey pods." >&2
+        echo "WARNING: Manual GKE node-pool shrink on '${VALKEY_POOL}' (${cur_per_zone} -> ${target} per zone) deletes" >&2
+        echo "arbitrary nodes concurrently and can evict active Valkey pods." >&2
         echo "Prefer letting Cluster Autoscaler reclaim empty nodes after './bin/valkey.sh scale'." >&2
         echo "Re-run with '--yes' if you are certain the excess nodes are empty:" >&2
         echo "  $0 scale ${target} --yes" >&2
@@ -162,7 +198,7 @@ status)
     echo
     gcloud container node-pools list \
         --project "${PROJECT_ID}" --cluster "${CLUSTER_NAME}" "${LOCATION_FLAG}" \
-        --format='table(name,config.machineType,initialNodeCount,autoscaling.enabled,autoscaling.minNodeCount,autoscaling.maxNodeCount,status)'
+        --format='table(name,config.machineType,locations,initialNodeCount,autoscaling.enabled,autoscaling.minNodeCount,autoscaling.maxNodeCount,status)'
     ;;
 clean)
     echo "Deleting GKE cluster '${CLUSTER_NAME}' in ${LOCATION} (project ${PROJECT_ID})."
