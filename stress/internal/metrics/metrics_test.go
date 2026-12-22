@@ -102,6 +102,49 @@ func TestTickMergesWorkersAndResets(t *testing.T) {
 	}
 }
 
+func TestRecordBatchCountsOpsIndividuallyAndLatencyOnce(t *testing.T) {
+	c := newTestCollector(1)
+	t0 := time.Now()
+	c.Enable(t0)
+	c.Recorder(0).RecordBatch(
+		[]workload.Op{workload.OpGet, workload.OpGet, workload.OpSet, workload.OpSet},
+		[]error{nil, nil, nil, io.EOF},
+		4*time.Millisecond,
+	)
+	c.Tick(t0.Add(time.Second))
+	res := c.Result()
+	if res.TotalOps[workload.OpGet] != 2 || res.TotalOps[workload.OpSet] != 1 || res.TotalErrors[ErrConnection] != 1 {
+		t.Fatalf("unexpected batch counts: ops=%v errs=%v", res.TotalOps, res.TotalErrors)
+	}
+	// One round trip must record exactly 1 sample in OverallAll (not 3).
+	if res.OverallAll.Count != 1 {
+		t.Fatalf("OverallAll.Count = %d, want 1 round-trip sample", res.OverallAll.Count)
+	}
+}
+
+func TestStartAndFlushDoesNotDoubleFinalTick(t *testing.T) {
+	cfg := config.Default().Metrics
+	cfg.Interval = 500 * time.Millisecond
+	cfg.Percentiles = []float64{50, 99}
+	c := NewCollector(cfg, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.Start(ctx, func() {})
+	t0 := time.Now()
+	c.Enable(t0)
+	c.Recorder(0).Record(workload.OpGet, time.Millisecond, nil)
+	cancel()
+	// Wait for Start to exit; no snapshot should have been emitted before Flush.
+	c.wg.Wait()
+	if n := len(c.Result().Snapshots); n != 0 {
+		t.Fatalf("Start emitted %d snapshots on cancel before Flush, want 0", n)
+	}
+	c.Flush(t0.Add(200 * time.Millisecond))
+	res := c.Result()
+	if len(res.Snapshots) != 1 || res.TotalOps[workload.OpGet] != 1 {
+		t.Fatalf("expected single snapshot after Flush, got %+v", res)
+	}
+}
+
 func TestTickBeforeEnableDiscards(t *testing.T) {
 	c := newTestCollector(1)
 	t0 := time.Now()
@@ -172,7 +215,6 @@ func TestFlushBypassesDebounceForTrailingOps(t *testing.T) {
 	c.Enable(t0)
 	c.Recorder(0).Record(workload.OpGet, time.Millisecond, nil)
 	c.Tick(t0.Add(time.Second))
-	// Worker records one more op 5ms after the tick (< Interval/10 debounce).
 	c.Recorder(0).Record(workload.OpSet, 2*time.Millisecond, nil)
 	c.Flush(t0.Add(1005 * time.Millisecond))
 	res := c.Result()

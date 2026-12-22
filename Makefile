@@ -1,18 +1,18 @@
-# Redis on GKE — modeled after elasticsearch-cn/elastic-on-gke.
-# Default topology is cluster mode (sharded). See README.md.
+# Valkey on GKE — official valkey-io/valkey-operator + bare-metal GKE tuning.
+# Default topology is Valkey Cluster (sharded). See README.md.
 
-.PHONY: all gke operator cluster sentinel demo scale status password \
-        backup-setup backup-deploy backup-run clean-redis destroy-cluster clean \
-        demo-all demo-gke
+.PHONY: all gke operator cluster sentinel demo scale verify-topology alerts \
+        status password backup-setup backup-deploy backup-run clean-valkey \
+        destroy-cluster clean demo-all demo-gke stress-pool stress-build stress-run
 
-# One-shot production: GKE cluster (regional C4) + operator + Redis Cluster
+# One-shot production: regional C4 GKE (Dataplane V2 + kernel tuning + CA) + operator + Valkey Cluster
 all: gke operator cluster
 
 gke:
 	./bin/gke.sh create
 
-# One-shot demo: GKE cluster (single-zone E2) + operator + standalone Redis
-demo-all: demo-gke operator demo
+# One-shot demo: single-zone E2 GKE + standalone Valkey
+demo-all: demo-gke demo
 
 demo-gke:
 	./bin/gke.sh create demo
@@ -20,24 +20,30 @@ demo-gke:
 operator:
 	./bin/operator.sh install
 
-cluster: operator
-	./bin/redis.sh deploy cluster
+cluster:
+	./bin/valkey.sh deploy cluster
 
-sentinel: operator
-	./bin/redis.sh deploy sentinel
+sentinel:
+	./bin/valkey.sh deploy sentinel
 
-demo: operator
-	./bin/redis.sh deploy demo
+demo:
+	./bin/valkey.sh deploy demo
 
 # usage: make scale N=5
 scale:
-	./bin/redis.sh scale $(N)
+	./bin/valkey.sh scale $(N)
+
+verify-topology:
+	./bin/valkey.sh verify-topology
+
+alerts:
+	./bin/valkey.sh alerts
 
 status:
-	./bin/redis.sh status
+	./bin/valkey.sh status
 
 password:
-	./bin/redis.sh password
+	./bin/valkey.sh password
 
 backup-setup:
 	./bin/backup.sh setup
@@ -48,17 +54,16 @@ backup-deploy:
 backup-run:
 	./bin/backup.sh run
 
-clean-redis:
-	./bin/redis.sh clean
+clean-valkey:
+	./bin/valkey.sh clean
 
 destroy-cluster:
 	./bin/gke.sh clean
 
-# Alias kept for README / elastic-on-gke symmetry; prefer destroy-cluster.
+# Alias kept for symmetry; prefer destroy-cluster.
 clean: destroy-cluster
 
 # --- stress test (see stress/README.md) ---
-.PHONY: stress-pool stress-build stress-run
 # Dedicated tainted node for the load generator (required on the prod profile)
 stress-pool:
 	./bin/gke.sh stress-pool create

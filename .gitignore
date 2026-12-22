@@ -13,10 +13,11 @@ credentials*.json
 service-account*.json
 gcp-key*.json
 
-# Redis Backups & Temporary Data
+# Valkey / Redis Backups & Temporary Data
 *.rdb
 *.aof
 *.local.yml
+restore/
 
 # Go Binaries and Build Artifacts
 bin/redis-stress

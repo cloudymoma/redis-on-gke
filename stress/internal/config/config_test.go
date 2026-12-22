@@ -42,6 +42,9 @@ func TestParseEmptyIsDefault(t *testing.T) {
 	if cfg.Workload.Concurrency != Default().Workload.Concurrency {
 		t.Errorf("empty config should equal defaults")
 	}
+	if cfg.Target.Addrs[0] != "valkey-cluster:6379" || cfg.Target.PasswordEnv != "VALKEY_PASSWORD" {
+		t.Errorf("unexpected default target: %+v", cfg.Target)
+	}
 }
 
 func TestParseRejectsUnknownField(t *testing.T) {
@@ -60,6 +63,11 @@ func TestValidate(t *testing.T) {
 		{"no addrs", func(c *Config) { c.Target.Addrs = nil }, "target.addrs"},
 		{"sentinel needs master", func(c *Config) { c.Target.Mode = ModeSentinel }, "target.sentinel_master"},
 		{"master only for sentinel", func(c *Config) { c.Target.SentinelMaster = "m" }, "target.sentinel_master"},
+		{"sentinel username only for sentinel", func(c *Config) { c.Target.SentinelUsername = "sentinel" }, "target.sentinel_username"},
+		{"sentinel password only for sentinel", func(c *Config) { c.Target.SentinelPasswordEnv = "SPW" }, "target.sentinel_password_env"},
+		{"tls_ca_cert requires tls", func(c *Config) { c.Target.TLSCACert = "/ca.crt" }, "target.tls_ca_cert"},
+		{"bad max_retries", func(c *Config) { c.Target.MaxRetries = -2 }, "target.max_retries"},
+		{"read_only only for cluster", func(c *Config) { c.Target.Mode = ModeStandalone; c.Target.ReadOnly = true }, "target.read_only"},
 		{"zero duration", func(c *Config) { c.Workload.Duration = 0 }, "workload.duration"},
 		{"negative warmup", func(c *Config) { c.Workload.Warmup = -time.Second }, "workload.warmup"},
 		{"zero concurrency", func(c *Config) { c.Workload.Concurrency = 0 }, "workload.concurrency"},
@@ -75,8 +83,6 @@ func TestValidate(t *testing.T) {
 		{"zero server interval", func(c *Config) { c.Metrics.ServerInterval = 0 }, "metrics.server_interval"},
 		{"no percentiles", func(c *Config) { c.Metrics.Percentiles = nil }, "metrics.percentiles"},
 		{"percentile > 100", func(c *Config) { c.Metrics.Percentiles = []float64{101} }, "metrics.percentiles"},
-		// The report summary reads p50/p99/p99.9 by name; a list without them would
-		// silently report 0.00ms in the headline tiles and the final log line.
 		{"percentiles missing summary set", func(c *Config) { c.Metrics.Percentiles = []float64{90, 99} }, "metrics.percentiles"},
 	}
 	for _, tt := range tests {
@@ -91,5 +97,15 @@ func TestValidate(t *testing.T) {
 	}
 	if err := Default().Validate(); err != nil {
 		t.Fatalf("defaults must validate: %v", err)
+	}
+}
+
+func TestBundledConfigsValidate(t *testing.T) {
+	for _, rel := range []string{"../../config.yaml", "../../config.demo.yaml", "../../config.sentinel.yaml"} {
+		t.Run(rel, func(t *testing.T) {
+			if _, err := Load(rel); err != nil {
+				t.Fatalf("Load(%s): %v", rel, err)
+			}
+		})
 	}
 }

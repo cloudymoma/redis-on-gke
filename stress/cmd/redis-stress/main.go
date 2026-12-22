@@ -1,4 +1,4 @@
-// Command redis-stress runs a configurable GET/SET load test against Redis
+// Command redis-stress runs a configurable GET/SET load test against Valkey/Redis
 // and writes report.html + report.json.
 package main
 
@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"golang.org/x/time/rate"
 
 	"redis-stress/internal/config"
 	"redis-stress/internal/metrics"
@@ -54,7 +52,11 @@ func run(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	client := workload.NewClient(cfg.Target, cfg.Workload.Concurrency)
+	client, err := workload.NewClient(cfg.Target, cfg.Workload.Concurrency)
+	if err != nil {
+		logger.Printf("client config error: %v", err)
+		return exitConfig
+	}
 	defer client.Close()
 
 	pctx, pcancel := context.WithTimeout(ctx, 2*cfg.Target.DialTimeout)
@@ -105,13 +107,9 @@ func run(args []string, stderr io.Writer) int {
 	for i := range recs {
 		recs[i] = collector.Recorder(i)
 	}
-	var limiter *rate.Limiter
-	if cfg.Workload.RateLimit > 0 {
-		limiter = rate.NewLimiter(rate.Limit(cfg.Workload.RateLimit), max(cfg.Workload.Concurrency, cfg.Workload.Pipeline))
-	}
 	workDone := make(chan struct{})
 	go func() {
-		workload.Run(runCtx, client, cfg.Workload, recs, limiter)
+		workload.Run(runCtx, client, cfg.Workload, recs)
 		close(workDone)
 	}()
 
@@ -153,9 +151,10 @@ func run(args []string, stderr io.Writer) int {
 		logger.Printf("report error: %v", err)
 		return exitReport
 	}
-	logger.Printf("report written to %s: ops=%d mean=%.0f ops/s p50=%.2fms p99=%.2fms errors=%d exit=%s",
+	logger.Printf("report written to %s: ops=%d mean=%.0f ops/s p50=%.2fms p99=%.2fms p99.9=%.2fms max_fork=%.2fms failovers=%d errors=%d exit=%s",
 		*outDir, res.Summary.TotalOps, res.Summary.MeanOpsPerSec,
-		res.Summary.P50Micros/1000, res.Summary.P99Micros/1000, res.Summary.TotalErrors, exitReason)
+		res.Summary.P50Micros/1000, res.Summary.P99Micros/1000, res.Summary.P999Micros/1000,
+		float64(res.Summary.MaxForkMicros)/1000, res.Summary.Failovers, res.Summary.TotalErrors, exitReason)
 	if aborted.Load() {
 		return exitAborted
 	}

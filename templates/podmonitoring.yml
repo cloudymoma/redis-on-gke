@@ -1,0 +1,31 @@
+# GKE Managed Service for Prometheus (GMP) PodMonitoring resources.
+# Scrapes Valkey exporter sidecars (port "metrics", 9121) and valkey-operator (:8443).
+# Placeholders (__X__) are rendered by bin/valkey.sh / bin/operator.sh.
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: valkey-metrics
+  namespace: __NAMESPACE__
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: valkey
+  endpoints:
+    - port: metrics
+      interval: 15s
+      path: /metrics
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: valkey-operator-metrics
+  namespace: __OPERATOR_NAMESPACE__
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: valkey-operator
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics

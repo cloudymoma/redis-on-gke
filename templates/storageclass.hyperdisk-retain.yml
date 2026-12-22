@@ -1,0 +1,19 @@
+# Production StorageClass for C4/C3 nodes: Hyperdisk Balanced with Retain policy
+# so deleting a PVC releases the underlying GCE disk instead of immediately
+# destroying data. Works on regular/stable GKE channels (no 1.35.3+ dynamic
+# StorageClass dependency).
+#
+# Provisioned performance for >= 30 GiB volumes (within Hyperdisk Balanced bounds:
+# max 500 IOPS/GiB = 15,000 IOPS; throughput [max(140, IOPS/256), min(2400, IOPS/4)]).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: valkey-hyperdisk-retain
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: hyperdisk-balanced
+  provisioned-iops-on-create: "6000"
+  provisioned-throughput-on-create: "280Mi"
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true

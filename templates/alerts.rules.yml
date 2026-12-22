@@ -1,0 +1,86 @@
+# GKE Managed Service for Prometheus (GMP) alerting rules for Valkey on GKE.
+# Applied via `make alerts` (or `kubectl apply` after rendering __NAMESPACE__).
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: Rules
+metadata:
+  name: valkey-slo-alerts
+  namespace: __NAMESPACE__
+spec:
+  groups:
+    - name: valkey-availability
+      interval: 30s
+      rules:
+        - alert: ValkeyInstanceDown
+          expr: redis_up{namespace="__NAMESPACE__"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey pod {{ $labels.pod }} is unreachable by exporter"
+        - alert: ValkeyClusterNotOK
+          expr: redis_cluster_state{namespace="__NAMESPACE__"} != 1
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey Cluster state is FAIL on {{ $labels.pod }}"
+        - alert: ValkeyPrimaryNoConnectedReplica
+          expr: redis_instance_info{namespace="__NAMESPACE__",role="master"} == 1 and on(pod) redis_connected_slaves{namespace="__NAMESPACE__"} < 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey primary {{ $labels.pod }} has zero connected replicas"
+        - alert: ValkeyClusterSlotsMissing
+          expr: redis_cluster_slots_ok{namespace="__NAMESPACE__"} < 16384
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey Cluster on {{ $labels.pod }} covers fewer than 16384 slots"
+    - name: valkey-performance
+      interval: 30s
+      rules:
+        - alert: ValkeyHighMemoryUsage
+          expr: redis_memory_used_bytes{namespace="__NAMESPACE__"} / clamp_min(redis_memory_max_bytes{namespace="__NAMESPACE__"}, 1) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey {{ $labels.pod }} used_memory exceeds 85% of maxmemory"
+        - alert: ValkeyMemoryFragmentationHigh
+          expr: redis_mem_fragmentation_ratio{namespace="__NAMESPACE__"} > 1.5 and redis_memory_used_bytes{namespace="__NAMESPACE__"} > 1073741824
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey {{ $labels.pod }} memory fragmentation ratio > 1.5"
+        - alert: ValkeyForkLatencySpike
+          expr: redis_latest_fork_usec{namespace="__NAMESPACE__"} > 50000
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey {{ $labels.pod }} latest fork exceeded 50ms (check THP / COW)"
+        - alert: ValkeyRejectedConnections
+          expr: increase(redis_rejected_connections_total{namespace="__NAMESPACE__"}[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey {{ $labels.pod }} rejected client connections"
+        - alert: ValkeyBgsaveFailed
+          expr: redis_rdb_last_bgsave_status{namespace="__NAMESPACE__"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey {{ $labels.pod }} last RDB BGSAVE failed"
+        - alert: ValkeyContainerCPUThrottled
+          expr: rate(container_cpu_cfs_throttled_periods_total{namespace="__NAMESPACE__"}[5m]) / clamp_min(rate(container_cpu_cfs_periods_total{namespace="__NAMESPACE__"}[5m]), 1) > 0.01
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey container on {{ $labels.pod }} experienced CFS throttling (verify cpuCFSQuota: false)"

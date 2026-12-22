@@ -1,0 +1,28 @@
+# redis-stress configuration for Valkey Sentinel HA (templates/valkey.sentinel.values.yml).
+target:
+  mode: sentinel
+  addrs: ["valkey-sentinel-sentinel:26379"]
+  sentinel_master: mymaster
+  password_env: VALKEY_PASSWORD
+  sentinel_username: sentinel
+  sentinel_password_env: SENTINEL_PASSWORD
+  dial_timeout: 5s
+  read_timeout: 2s
+
+workload:
+  duration: 2m
+  warmup: 10s
+  concurrency: 100
+  pipeline: 1
+  read_ratio: 0.8
+  key_space: 500000
+  key_prefix: "stress:"
+  value_size: 256
+  preload: true
+
+metrics:
+  interval: 1s
+  server_interval: 5s
+
+report:
+  title: "valkey-sentinel 9.2 (100 clients, 80/20 GET/SET)"

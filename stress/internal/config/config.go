@@ -34,13 +34,20 @@ type Config struct {
 }
 
 type Target struct {
-	Mode           string        `yaml:"mode" json:"mode"`
-	Addrs          []string      `yaml:"addrs" json:"addrs"`
-	SentinelMaster string        `yaml:"sentinel_master" json:"sentinel_master"`
-	PasswordEnv    string        `yaml:"password_env" json:"password_env"`
-	TLS            bool          `yaml:"tls" json:"tls"`
-	DialTimeout    time.Duration `yaml:"dial_timeout" json:"dial_timeout"`
-	ReadTimeout    time.Duration `yaml:"read_timeout" json:"read_timeout"`
+	Mode                string        `yaml:"mode" json:"mode"`
+	Addrs               []string      `yaml:"addrs" json:"addrs"`
+	SentinelMaster      string        `yaml:"sentinel_master" json:"sentinel_master"`
+	Username            string        `yaml:"username" json:"username"`
+	PasswordEnv         string        `yaml:"password_env" json:"password_env"`
+	SentinelUsername    string        `yaml:"sentinel_username" json:"sentinel_username"`
+	SentinelPasswordEnv string        `yaml:"sentinel_password_env" json:"sentinel_password_env"`
+	TLS                 bool          `yaml:"tls" json:"tls"`
+	TLSCACert           string        `yaml:"tls_ca_cert" json:"tls_ca_cert"`
+	MaxRetries          int           `yaml:"max_retries" json:"max_retries"`
+	ReadOnly            bool          `yaml:"read_only" json:"read_only"`
+	RouteByLatency      bool          `yaml:"route_by_latency" json:"route_by_latency"`
+	DialTimeout         time.Duration `yaml:"dial_timeout" json:"dial_timeout"`
+	ReadTimeout         time.Duration `yaml:"read_timeout" json:"read_timeout"`
 }
 
 type Workload struct {
@@ -74,8 +81,9 @@ func Default() Config {
 	return Config{
 		Target: Target{
 			Mode:        ModeCluster,
-			Addrs:       []string{"redis-cluster-leader:6379"},
-			PasswordEnv: "REDIS_PASSWORD",
+			Addrs:       []string{"valkey-cluster:6379"},
+			PasswordEnv: "VALKEY_PASSWORD",
+			MaxRetries:  3,
 			DialTimeout: 5 * time.Second,
 			ReadTimeout: 2 * time.Second,
 		},
@@ -139,6 +147,21 @@ func (c Config) Validate() error {
 	}
 	if (t.Mode == ModeSentinel) != (t.SentinelMaster != "") {
 		return errors.New("target.sentinel_master: required when mode is sentinel, must be empty otherwise")
+	}
+	if t.SentinelUsername != "" && t.Mode != ModeSentinel {
+		return errors.New("target.sentinel_username: only valid when mode is sentinel")
+	}
+	if t.SentinelPasswordEnv != "" && t.Mode != ModeSentinel {
+		return errors.New("target.sentinel_password_env: only valid when mode is sentinel")
+	}
+	if t.TLSCACert != "" && !t.TLS {
+		return errors.New("target.tls_ca_cert: requires target.tls: true")
+	}
+	if t.MaxRetries < -1 {
+		return fmt.Errorf("target.max_retries: must be >= -1 (-1 disables retries), got %d", t.MaxRetries)
+	}
+	if t.Mode != ModeCluster && (t.ReadOnly || t.RouteByLatency) {
+		return errors.New("target.read_only and target.route_by_latency: only valid when mode is cluster")
 	}
 	if t.DialTimeout <= 0 || t.ReadTimeout <= 0 {
 		return errors.New("target.dial_timeout and target.read_timeout: must be > 0")

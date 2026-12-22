@@ -38,8 +38,8 @@ func fixture() Result {
 		OverallAll:  pct(470, 2000),
 	}
 	samples := []sampler.Sample{
-		{At: t0, NodeID: "10.0.0.1:6379", Addr: "10.0.0.1:6379", Fields: sampler.ServerFields{Role: "master", UsedMemory: 1 << 20, OpsPerSec: 500, ConnectedClients: 50, KeyspaceHits: 100, KeyspaceMisses: 0, Keys: 1000}},
-		{At: t0.Add(2 * time.Second), NodeID: "10.0.0.1:6379", Addr: "10.0.0.1:6379", Fields: sampler.ServerFields{Role: "master", UsedMemory: 2 << 20, OpsPerSec: 1000, ConnectedClients: 50, KeyspaceHits: 190, KeyspaceMisses: 10, Keys: 1000}},
+		{At: t0, NodeID: "10.0.0.1:6379", Addr: "10.0.0.1:6379", Fields: sampler.ServerFields{Role: "master", RunID: "aaaa1111", UsedMemory: 1 << 20, UsedMemoryRSS: 2 << 20, MemFragmentationRatio: 1.1, LatestForkUsec: 800, OpsPerSec: 500, ConnectedClients: 50, ConnectedReplicas: 1, KeyspaceHits: 100, KeyspaceMisses: 0, Keys: 1000}},
+		{At: t0.Add(2 * time.Second), NodeID: "10.0.0.1:6379", Addr: "10.0.0.1:6379", Fields: sampler.ServerFields{Role: "master", RunID: "aaaa1111", UsedMemory: 2 << 20, UsedMemoryRSS: 3 << 20, MemFragmentationRatio: 1.15, LatestForkUsec: 1500, OpsPerSec: 1000, ConnectedClients: 50, ConnectedReplicas: 1, KeyspaceHits: 190, KeyspaceMisses: 10, Keys: 1000}},
 		{At: t0.Add(-time.Minute), NodeID: "old", Addr: "old"},
 	}
 	meta := Meta{Title: "fixture <run>", Version: "test", Start: t0, End: t0.Add(2 * time.Second), DurationS: 2, PreloadS: 0.5, ExitReason: "completed", GeneratedAt: t0}
@@ -55,11 +55,35 @@ func TestBuildSummary(t *testing.T) {
 	if s.P50Micros != 470 || s.P99Micros != 2000 || s.P999Micros != 4000 || s.MaxMicros != 6000 {
 		t.Errorf("summary latency = %+v", s)
 	}
+	if s.MaxForkMicros != 1500 || s.Failovers != 0 {
+		t.Errorf("fork/failover = %+v", s)
+	}
 	if s.HitRatio < 0.89 || s.HitRatio > 0.91 {
 		t.Errorf("hit ratio = %v, want 0.9", s.HitRatio)
 	}
 	if len(r.Server) != 1 || r.Server[0].Role != "master" || len(r.Server[0].Samples) != 2 {
 		t.Errorf("server series = %+v (samples before start must be dropped)", r.Server)
+	}
+}
+
+func TestHitRatioHandlesRunIDFailover(t *testing.T) {
+	t0 := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	node := "valkey-sentinel-sentinel:26379"
+	samples := []sampler.Sample{
+		// Old primary (RunID=old1): +90 hits, +10 misses
+		{At: t0, NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "old1", KeyspaceHits: 1000, KeyspaceMisses: 100}},
+		{At: t0.Add(time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "old1", KeyspaceHits: 1090, KeyspaceMisses: 110}},
+		// Failover to new primary (RunID=new2) whose counters start low: +90 hits, +10 misses
+		{At: t0.Add(2 * time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "new2", KeyspaceHits: 10, KeyspaceMisses: 0}},
+		{At: t0.Add(3 * time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "new2", KeyspaceHits: 100, KeyspaceMisses: 10}},
+	}
+	meta := Meta{Start: t0, End: t0.Add(3 * time.Second), DurationS: 3}
+	r := Build(meta, config.Default(), metrics.ClientResult{}, samples)
+	if r.Summary.Failovers != 1 {
+		t.Fatalf("failovers = %d, want 1", r.Summary.Failovers)
+	}
+	if r.Summary.HitRatio < 0.89 || r.Summary.HitRatio > 0.91 {
+		t.Fatalf("hit ratio across failover = %v, want 0.9", r.Summary.HitRatio)
 	}
 }
 
@@ -106,14 +130,12 @@ func TestWriteAndJSONRoundTrip(t *testing.T) {
 }
 
 func TestHitRatioIgnoresFailedSamples(t *testing.T) {
-	// A sampler error leaves Fields zero-valued; a failed edge sample must
-	// not drag the keyspace delta negative or to zero.
 	t0 := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
 	node := "10.0.0.1:6379"
 	samples := []sampler.Sample{
 		{At: t0, NodeID: node, Addr: node, Err: "dial tcp: connection refused"},
-		{At: t0.Add(time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{KeyspaceHits: 100, KeyspaceMisses: 0}},
-		{At: t0.Add(2 * time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{KeyspaceHits: 190, KeyspaceMisses: 10}},
+		{At: t0.Add(time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "r1", KeyspaceHits: 100, KeyspaceMisses: 0}},
+		{At: t0.Add(2 * time.Second), NodeID: node, Addr: node, Fields: sampler.ServerFields{RunID: "r1", KeyspaceHits: 190, KeyspaceMisses: 10}},
 		{At: t0.Add(3 * time.Second), NodeID: node, Addr: node, Err: "i/o timeout"},
 	}
 	meta := Meta{Start: t0, End: t0.Add(3 * time.Second), DurationS: 3}

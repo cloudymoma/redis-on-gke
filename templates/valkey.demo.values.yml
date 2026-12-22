@@ -1,0 +1,83 @@
+# Standalone Valkey 9.2 — single pod for dev/PoC (no HA, no sharding)
+# using the official valkey/valkey Helm chart (1.1.1).
+# Placeholders (__X__) are rendered by bin/valkey.sh deploy demo.
+fullnameOverride: valkey-standalone
+
+image:
+  registry: docker.io
+  repository: valkey/valkey
+  tag: "__VALKEY_TAG__"
+  pullPolicy: IfNotPresent
+
+podSecurityContext:
+  fsGroup: 1000
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 500m
+    memory: 1Gi
+
+initResources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 500m
+    memory: 1Gi
+
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: valkey-pd-balanced
+
+auth:
+  enabled: true
+  usersExistingSecret: __SECRET_NAME__
+  aclUsers:
+    default:
+      permissions: "~* &* +@all"
+      passwordKey: default
+
+metrics:
+  enabled: true
+  exporter:
+    port: 9121
+    image:
+      registry: ghcr.io
+      repository: oliver006/redis_exporter
+      tag: "__EXPORTER_TAG__"
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+extraConfig: |
+  maxmemory 629145600
+  maxmemory-policy noeviction
+  appendonly yes
+  appendfsync everysec
+  no-appendfsync-on-rewrite yes
+  lazyfree-lazy-eviction yes
+  lazyfree-lazy-expire yes
+  lazyfree-lazy-server-del yes
+  tcp-keepalive 60

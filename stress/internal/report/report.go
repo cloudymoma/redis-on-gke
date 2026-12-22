@@ -45,6 +45,8 @@ type Summary struct {
 	P99Micros     float64 `json:"p99_us"`
 	P999Micros    float64 `json:"p999_us"`
 	MaxMicros     float64 `json:"max_us"`
+	MaxForkMicros int64   `json:"max_fork_us"`
+	Failovers     int     `json:"failovers"`
 	TotalErrors   int64   `json:"total_errors"`
 	ErrorRate     float64 `json:"error_rate"`
 	HitRatio      float64 `json:"hit_ratio"`
@@ -111,26 +113,35 @@ func Build(meta Meta, cfg config.Config, client metrics.ClientResult, samples []
 		}
 	}
 
-	// Keyspace deltas use the first and last *successful* sample per node
-	// (a sample where INFO failed has zero-valued Fields, and one where
-	// DBSIZE failed also carries Err and is skipped to match the charts).
+	// Accumulate per-step keyspace deltas across consecutive successful samples
+	// with matching RunID so failovers or restarts (where counters reset to 0)
+	// never corrupt HitRatio with negative deltas, while counting observed
+	// RunID transitions as Failovers and recording max fork latency.
 	var hits, misses int64
 	for _, n := range r.Server {
-		var first, last *sampler.ServerFields
+		var prev *sampler.ServerFields
 		for i := range n.Samples {
 			if n.Samples[i].Err != "" {
 				continue
 			}
-			if first == nil {
-				first = &n.Samples[i].Fields
+			curr := &n.Samples[i].Fields
+			if curr.LatestForkUsec > s.MaxForkMicros {
+				s.MaxForkMicros = curr.LatestForkUsec
 			}
-			last = &n.Samples[i].Fields
+			if prev != nil {
+				if prev.RunID != "" && curr.RunID != "" && prev.RunID != curr.RunID {
+					s.Failovers++
+				} else {
+					dh := curr.KeyspaceHits - prev.KeyspaceHits
+					dm := curr.KeyspaceMisses - prev.KeyspaceMisses
+					if dh >= 0 && dm >= 0 {
+						hits += dh
+						misses += dm
+					}
+				}
+			}
+			prev = curr
 		}
-		if first == nil || first == last {
-			continue
-		}
-		hits += last.KeyspaceHits - first.KeyspaceHits
-		misses += last.KeyspaceMisses - first.KeyspaceMisses
 	}
 	if hits+misses > 0 {
 		s.HitRatio = float64(hits) / float64(hits+misses)

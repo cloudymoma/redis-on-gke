@@ -1,10 +1,9 @@
 # redis-stress configuration for the demo topology (make demo-all):
-# one standalone Redis pod on a single e2-standard-4 node. Kept light so the
-# load generator and the server fit on the same node. See stress/README.md.
+# one standalone Valkey 9.2 pod on a single e2-standard-4 node.
 target:
   mode: standalone
-  addrs: ["redis-standalone:6379"]
-  password_env: REDIS_PASSWORD
+  addrs: ["valkey-standalone:6379"]
+  password_env: VALKEY_PASSWORD
   dial_timeout: 5s
   read_timeout: 2s
 
@@ -24,4 +23,4 @@ metrics:
   server_interval: 5s
 
 report:
-  title: "demo standalone, 20 clients, 80/20 GET/SET"
+  title: "demo standalone Valkey 9.2 (20 clients, 80/20 GET/SET)"

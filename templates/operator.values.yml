@@ -1,0 +1,82 @@
+# Helm values for the official valkey/valkey-operator chart (0.10.1 / v0.10.0).
+# Placeholders (__X__) are rendered by bin/operator.sh.
+replicaCount: __OPERATOR_REPLICAS__
+
+rbac:
+  create: true
+  # Least-privilege RBAC: bind only inside the watched Valkey namespace.
+  namespaced: true
+
+manager:
+  leaderElection:
+    enabled: true
+  watchNamespaces:
+    - __NAMESPACE__
+  defaultImages:
+    valkey: __VALKEY_IMAGE__
+    exporter: __EXPORTER_IMAGE__
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+podDisruptionBudget:
+  enabled: __OPERATOR_PDB__
+  maxUnavailable: 1
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: valkey-operator
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: valkey-operator
+
+# Allow GMP/Prometheus scrapes on :8443; chart injects DNS/apiserver/Valkey egress.
+# NOTE: On GKE, the Kubernetes API server endpoint listens on port 443 (not 6443).
+networkPolicy:
+  enabled: true
+  defaultEgressRules: true
+  valkeyPort: 6379
+  apiServerPort: 443
+  dnsNamespace: kube-system
+  extraIngress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+  extraEgress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+metrics:
+  enabled: true
+  port: 8443
+  secure: false

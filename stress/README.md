@@ -1,58 +1,42 @@
-# redis-stress
+# redis-stress (Valkey / Redis Load Generator)
 
-Standalone Go load generator for the Redis deployment in this repo. One YAML
-file drives it; the output is a self-contained `report.html` (charts, no
-external assets) and a `report.json` twin.
+Standalone Go load generator for the Valkey deployments in this repo. One YAML
+file drives it; the output is a self-contained `report.html` (embedded Chart.js,
+no external assets) and a `report.json` twin.
 
 ## Quick start (in-cluster)
 
-    make stress-pool           # once: dedicated load-generator node (prod profile)
-    make stress-build          # Cloud Build → Artifact Registry, writes stress/.image
-    make stress-run            # cluster topology: uses stress/config.yaml
-    make stress-run CONFIG=stress/config.demo.yaml   # demo topology (standalone)
-    make stress-run CONFIG=stress/my-scenario.yaml
+    make stress-pool                                     # once: dedicated load-generator node (prod profile)
+    make stress-build                                    # Cloud Build → Artifact Registry, writes stress/.image
+    make stress-run                                      # Valkey Cluster: uses stress/config.yaml
+    make stress-run CONFIG=stress/config.sentinel.yaml   # Valkey Sentinel HA
+    make stress-run CONFIG=stress/config.demo.yaml       # Demo standalone
 
-`config.yaml` targets `redis-cluster-leader` in cluster mode and will exit 3
-(preflight failed) against the demo deployment; `config.demo.yaml` targets
-`redis-standalone` with a load sized for the single E2 node. `build` needs the
-Cloud Build and Artifact Registry APIs enabled.
+The Job runs on the `valkey-stress` node pool (`./bin/gke.sh stress-pool
+create`): one node in `${ZONE}` with the taint `dedicated=valkey-stress:NoSchedule`,
+using Guaranteed QoS so the load generator never competes with Valkey pods and
+never suffers client-side CFS jitter. The Job pod carries the
+`app.kubernetes.io/part-of: valkey-client` label required by the cluster
+`NetworkPolicy`.
 
-The Job runs on the `redis-stress` node pool (`./bin/gke.sh stress-pool
-create`): one node in `${ZONE}` with the taint `dedicated=redis-stress:NoSchedule`,
-so the load generator never competes with a Redis pod for CPU and Redis pods
-never land there. `run` refuses to start on the prod profile without it; the
-single-node demo cluster falls back to sharing its node. The pool is a single
-zone, so traffic to shards in the other two zones includes cross-zone RTT, as
-it would for a real zonal client. Delete it when done:
-`./bin/gke.sh stress-pool delete`.
+> Note: the single stress node sits in `${ZONE}`, so traffic to shards in the
+> other two zones includes cross-zone RTT (realistic for a zonal app). Delete
+> the pool when done: `./bin/gke.sh stress-pool delete`.
 
-`run.sh run` creates a ConfigMap from the config, launches a Job in the
-`redis` namespace with the password injected from `redis-secret`, streams
-logs, copies the report to `stress/reports/<timestamp>/` and deletes the Job.
-The pod holds for `HOLD_SECONDS` (default 600) after writing so the copy can
-happen.
-
-## Sentinel topology (in-cluster)
-
-There is no bundled config; copy `config.yaml` and change the target:
-
-    target:
-      mode: sentinel
-      addrs: ["redis-sentinel-sentinel:26379"]   # operator Service: <RedisSentinel.name>-sentinel
-      sentinel_master: myMaster                  # operator default masterGroupName
+`run.sh run` checks `kubectl` context alignment, creates a ConfigMap, launches
+the Job in `valkey` with `VALKEY_PASSWORD` and `SENTINEL_PASSWORD` injected
+from `valkey-secret`, streams logs (auto-reconnecting on long-test API stream
+timeouts), copies the report to `stress/reports/<timestamp>/`, and cleans up.
 
 ## Local use (standalone only)
 
-Cluster and sentinel modes cannot be tested through a port-forward: cluster
-clients must reach every shard directly, and sentinel hands out the master's
-pod IP, which is unreachable from outside the cluster. For the demo topology:
+Cluster and sentinel modes hand out pod DNS/IPs that are unreachable outside the
+cluster. For the demo standalone topology:
 
-    kubectl port-forward -n redis svc/redis-standalone 6379:6379 &
-    export REDIS_PASSWORD="$(./bin/redis.sh password)"
-    sed 's|redis-standalone:6379|127.0.0.1:6379|' stress/config.demo.yaml > stress/local.yaml
+    kubectl port-forward -n valkey svc/valkey-standalone 6379:6379 &
+    export VALKEY_PASSWORD="$(./bin/valkey.sh password)"
+    sed 's|valkey-standalone:6379|127.0.0.1:6379|' stress/config.demo.yaml > stress/local.yaml
     cd stress && go run ./cmd/redis-stress -config local.yaml -out ./out
-
-Expect lower numbers than in-cluster: every command crosses the port-forward.
 
 ## Configuration
 
@@ -60,19 +44,25 @@ See `config.yaml`; every field has a default. Key knobs:
 
 | Field | Meaning |
 |---|---|
-| `workload.concurrency` | goroutines, each with its own connection |
-| `workload.pipeline` | commands per round trip; latency is then per round trip |
+| `target.mode`, `addrs`, `sentinel_master` | `cluster`, `standalone`, or `sentinel` |
+| `target.username`, `password_env`, `sentinel_username`, `sentinel_password_env` | ACL usernames & env var names for data & Sentinel passwords |
+| `target.tls`, `tls_ca_cert` | TLS + optional custom CA PEM path |
+| `target.max_retries`, `read_only`, `route_by_latency` | Retry control (`-1` disables) and replica read routing |
+| `workload.concurrency` | Worker goroutines |
+| `workload.pipeline` | Commands per round trip; latency is recorded once per round trip |
 | `workload.read_ratio` | GET share, rest SET |
-| `workload.key_space`, `key_distribution`, `zipf_s` | key range and skew |
-| `workload.preload` | SET every key first so GETs hit |
-| `workload.rate_limit` | cap in ops/s, 0 = unlimited |
-| `metrics.server_interval` | INFO/DBSIZE sampling period per master |
+| `workload.key_space`, `key_distribution`, `zipf_s` | Key range and skew |
+| `workload.preload`, `ttl` | Parallel pipelined preload (honours TTL) |
+| `workload.rate_limit` | Target ops/s using per-worker open-loop pacing (eliminates Coordinated Omission and limiter lock contention); `0` = unlimited |
+| `metrics.server_interval` | `INFO` sampling period per primary |
 
 ## Report contents
 
-Summary tiles, config echo, throughput over time, latency percentiles over
-time, latency distribution, errors per interval and by class, per-node ops/s,
-keys, memory, clients and hit ratio, node table.
+Summary tiles (including **Max fork** latency and detected **Failovers**),
+config echo, throughput over time, latency percentiles over time, round-trip
+latency distribution, errors per interval and by class, per-node ops/s, keys,
+used/RSS memory, fragmentation ratio, max fork latency, replicas, clients, and
+failover-safe hit ratio.
 
 ## Exit codes
 

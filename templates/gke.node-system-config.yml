@@ -1,0 +1,35 @@
+# GKE node system configuration for bare-metal-class Valkey latency and stability.
+# Passed to `gcloud container clusters create` / `node-pools create` via
+# --system-config-from-file=templates/gke.node-system-config.yml.
+#
+# Notes:
+# - vm.overcommit_memory requires machines with >= 15 GiB RAM (c4-standard-4 = 16 GiB).
+# - On multi-NUMA C4 shapes (>= 48 vCPU), change topologyManager.policy to
+#   `single-numa-node` so each Valkey pod stays inside one NUMA domain.
+# - net.core.somaxconn is network-namespace-scoped on Linux, so it is also set
+#   inside podSecurityContext.sysctls on Valkey pods.
+# - Graceful shutdown on on-demand Standard nodes is governed by each pod's
+#   terminationGracePeriodSeconds (60s) + Cluster PDB (GKE restricts kubelet
+#   shutdownGracePeriodSeconds to Spot/preemptible pools).
+kubeletConfig:
+  cpuManagerPolicy: static
+  cpuCFSQuota: false
+  allowedUnsafeSysctls:
+    - net.core.somaxconn
+  topologyManager:
+    policy: best-effort
+    scope: pod
+linuxConfig:
+  transparentHugepageEnabled: TRANSPARENT_HUGEPAGE_ENABLED_NEVER
+  transparentHugepageDefrag: TRANSPARENT_HUGEPAGE_DEFRAG_NEVER
+  diskIoScheduler:
+    nodeAttachedDiskIoScheduler: none
+  sysctl:
+    vm.overcommit_memory: '1'
+    net.core.somaxconn: '32768'
+    net.core.netdev_max_backlog: '16384'
+    net.ipv4.tcp_tw_reuse: '1'
+    net.core.rmem_max: '16777216'
+    net.core.wmem_max: '16777216'
+    net.ipv4.tcp_rmem: '4096 87380 16777216'
+    net.ipv4.tcp_wmem: '4096 65536 16777216'

@@ -14,23 +14,25 @@ spec:
     metadata:
       labels:
         app: redis-stress
+        app.kubernetes.io/part-of: valkey-client
     spec:
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       # stress-pool:begin  run.sh drops this block only for a demo cluster without the pool.
       # Run on the dedicated node from `bin/gke.sh stress-pool create` so the
-      # load generator never competes with a Redis pod for CPU.
+      # load generator never competes with a Valkey pod for CPU.
       nodeSelector:
         cloud.google.com/gke-nodepool: __STRESS_POOL__
       tolerations:
-        - key: dedicated           # matches STRESS_TAINT in bin/config.sh
+        - key: __STRESS_TAINT_KEY__
           operator: Equal
-          value: redis-stress
+          value: __STRESS_TAINT_VALUE__
           effect: NoSchedule
       # stress-pool:end
       containers:
@@ -38,6 +40,7 @@ spec:
           image: __IMAGE__
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           command: ["/bin/sh", "-c"]
@@ -46,22 +49,38 @@ spec:
               /redis-stress -config /etc/redis-stress/config.yaml -out /out
               rc=$?
               echo "EXIT_CODE=$rc"
-              echo REPORT_READY
-              sleep __HOLD__
+              if [ -f /out/report.html ] && [ -f /out/report.json ]; then
+                echo REPORT_READY
+                sleep __HOLD__
+              else
+                echo NO_REPORT
+              fi
               exit $rc
           env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: __SECRET_NAME__
+                  key: default
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: __SECRET_NAME__
-                  key: password
+                  key: default
+            - name: SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: __SECRET_NAME__
+                  key: sentinel
+                  optional: true
+          # Guaranteed QoS so the load generator itself does not jitter during benchmarks.
           resources:
             requests:
-              cpu: 500m
-              memory: 512Mi
+              cpu: "__STRESS_CPU__"
+              memory: __STRESS_MEMORY__
             limits:
-              cpu: "4"
-              memory: 1Gi
+              cpu: "__STRESS_CPU__"
+              memory: __STRESS_MEMORY__
           volumeMounts:
             - name: config
               mountPath: /etc/redis-stress
@@ -73,4 +92,5 @@ spec:
           configMap:
             name: __CONFIGMAP__
         - name: out
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Gi

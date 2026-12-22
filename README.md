@@ -1,248 +1,209 @@
-# Redis on GKE
+# Valkey on GKE
 
-Deploy, manage, and scale **Redis Cluster** on Google Kubernetes Engine using the
-[OT-Container-Kit redis-operator](https://github.com/OT-CONTAINER-KIT/redis-operator)
-(Apache-2.0). Structure and workflow are modeled after
-[elasticsearch-cn/elastic-on-gke](https://github.com/elasticsearch-cn/elastic-on-gke),
-with the operator playing the role ECK plays there: you declare the desired
-topology in YAML, and the operator handles pod orchestration, slot resharding,
-and failover.
+Deploy, tune, and elastically scale **Valkey 9.2 Cluster** on Google Kubernetes
+Engine using the official
+[valkey-io/valkey-operator](https://github.com/valkey-io/valkey-operator) and
+[valkey-io/valkey-helm](https://github.com/valkey-io/valkey-helm) charts
+(BSD-3-Clause).
+
+Engineered for **bare-metal-class latency**, **multi-AZ production stability**,
+and **safe horizontal elasticity** on GKE.
+
+## Architecture Highlights
+
+- **Bare-Metal Performance on GKE**:
+  - Node system config ([templates/gke.node-system-config.yml](templates/gke.node-system-config.yml)):
+    disables Transparent Huge Pages (`TRANSPARENT_HUGEPAGE_ENABLED_NEVER` /
+    `DEFRAG_NEVER`), sets `vm.overcommit_memory=1`, `cpuManagerPolicy: static`,
+    `cpuCFSQuota: false`, `diskIoScheduler.nodeAttachedDiskIoScheduler: none`,
+    and TCP/socket backlog tuning.
+  - **Guaranteed QoS + exclusive CPU pinning**: each Valkey pod gets `3` integer
+    pinned cores and `10Gi` RAM (`requests == limits`) on dedicated `c4-standard-4`
+    nodes (1 Valkey pod/node via hard `podAntiAffinity`).
+  - **Valkey 9.2.2 tuning**: async multi-threaded `io-threads 3`, `no-appendfsync-on-rewrite yes`,
+    `repl-backlog-size 128mb`, `lazyfree-*`, `activedefrag yes`, `tcp-backlog 32768`
+    (paired with pod `net.core.somaxconn=32768`), and `GKE Dataplane V2` (eBPF).
+- **Multi-AZ Stability & High Availability**:
+  - **Zero single-AZ shard loss**: `scheduling.zone.spread.shard: Required`
+    guarantees every shard's primary and replica reside in **different zones**,
+    backed by `./bin/valkey.sh verify-topology`.
+  - **Cluster-wide PDB + graceful failover**: operator-managed `Cluster` PDB and
+    `terminationGracePeriodSeconds: 60` (`CLUSTER FAILOVER` on `SIGTERM`),
+    running on GKE `regular` release channel with weekly off-peak maintenance
+    windows and `max-surge=1, max-unavailable=0`.
+  - **Stable Hostname cluster discovery**: `preferredEndpointType: Hostname`
+    prevents stale Pod IP churn across restarts.
+  - **HA Operator**: 2 replicas with leader election, PDB, zone spread,
+    namespace-scoped RBAC, and NetworkPolicy.
+- **Safe Horizontal Elasticity**:
+  - GKE Cluster Autoscaler (`min=2`, `max=6` nodes/zone, `location-policy=BALANCED`)
+    paired with `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` on
+    Valkey pods: scale-out automatically provisions new C4 nodes, active Valkey
+    pods are never evicted by CA, and empty nodes are reclaimed after scale-in.
+  - Valkey 9 atomic `CLUSTER MIGRATESLOTS` resharding via `./bin/valkey.sh scale <n>`
+    with preflight health, open-slot, memory-headroom, and single-shard scale-in
+    safety guards, plus `persistence.reclaimPolicy: Delete` (preventing stale
+    `nodes.conf` on scale-in → scale-out) backed by `Retain` Hyperdisk StorageClass.
+- **Security, Observability & Replica-First Backups**:
+  - Private GKE nodes (with Cloud Router + Cloud NAT), default-deny `NetworkPolicy`
+    locking unauthenticated `cluster-bus` (`16379`) to cluster peers only, ACL
+    with 30-day automatic internal credential rotation, PSS `restricted` containers.
+  - GKE Managed Service for Prometheus (`PodMonitoring` + `Rules` SLO alerts).
+  - Dynamic `CLUSTER NODES` backup CronJob streaming RDBs from **healthy replicas**
+    with 16384-slot coverage assertion, `valkey-check-rdb` verification, and
+    write-only (`roles/storage.objectCreator`) GCS upload with UBLA + PAP + lifecycle.
 
 ## Layout
 
 ```
-├── Makefile               # topology targets (cluster is the default)
+├── Makefile                               # primary workflow targets
 ├── bin/
-│   ├── config.sh          # shared config — set PROJECT_ID/REGION here or via env
-│   ├── gke.sh             # GKE cluster: create | scale <n> | stress-pool | status | clean
-│   ├── operator.sh        # redis-operator: install | upgrade | status | uninstall
-│   ├── redis.sh           # workloads: deploy | scale | status | password | clean
-│   └── backup.sh          # GCS backups: setup | deploy | run | status
-└── templates/
-    ├── redis.cluster.yml  # PRIMARY: cluster mode, 3 shards + 3 replicas
-    ├── redis.sentinel.yml # HA without sharding (replication + sentinel)
-    ├── redis.demo.yml     # single standalone node (dev/PoC)
-    ├── backup.cronjob.yml # nightly per-shard RDB → GCS
-    ├── storageclass.hyperdisk.yml # dynamic class: Hyperdisk on C4, pd-balanced on E2 (Delete; demo)
-    └── storageclass.retain.yml    # same selection with reclaimPolicy Retain (cluster, sentinel)
+│   ├── config.sh                          # shared config + kubectl context guard
+│   ├── gke.sh                             # GKE cluster, Cloud NAT, CA, stress-pool
+│   ├── operator.sh                        # official valkey-operator Helm lifecycle
+│   ├── valkey.sh                          # deploy | scale | verify-topology | alerts | status | password | clean
+│   └── backup.sh                          # hardened GCS backups: setup | deploy | run | status | restore
+├── templates/
+│   ├── gke.node-system-config.yml         # kubelet static CPU, no-THP, sysctl, NVMe I/O
+│   ├── operator.values.yml                # HA valkey-operator values
+│   ├── valkey.cluster.yml                 # PRIMARY: ValkeyCluster (3 shards + 3 replicas)
+│   ├── valkey.sentinel.values.yml         # HA without sharding (valkey/valkey chart + Sentinel)
+│   ├── valkey.demo.values.yml             # single standalone node (dev/PoC)
+│   ├── networkpolicy.cluster.yml          # default-deny NetPol locking 16379 to peers
+│   ├── podmonitoring.yml                  # GKE Managed Prometheus scraping
+│   ├── alerts.rules.yml                   # GMP SLO alerting rules
+│   ├── backup.cronjob.yml                 # nightly replica-first RDB → GCS
+│   ├── storageclass.hyperdisk-retain.yml  # prod Hyperdisk Balanced (6000 IOPS / 280Mi/s, Retain)
+│   └── storageclass.pd-balanced.yml       # demo pd-balanced (Delete)
+└── stress/                                # Go load generator + HTML/JSON report
 ```
 
 ## Prerequisites
 
-- `gcloud` (authenticated, with a default project or `PROJECT_ID` exported),
-  `kubectl`, `helm` 3+
-- APIs enabled in the project (Cloud Build and Artifact Registry are only
-  needed for the stress test image):
+- `gcloud`, `kubectl`, `helm` 3.5+
+- GKE **1.31+** (uses `regular` release channel by default — no `rapid` required)
+- APIs enabled in the project (`cloudbuild` and `artifactregistry` only needed for `stress/`):
 
   ```bash
   gcloud services enable container.googleapis.com \
       cloudbuild.googleapis.com artifactregistry.googleapis.com
   ```
-- GKE **1.35.3-gke.1290000 or later** (the dynamic StorageClass needs it).
-- redis-operator chart **0.26.1** (pinned via `OPERATOR_VERSION` in
-  `bin/operator.sh`; needs >= 0.21.0 for the config init-container gate).
-  `bin/gke.sh create` uses the `rapid` release channel by default
-  (`GKE_RELEASE_CHANNEL` to override) and fails if the created cluster is older.
 
-## Quickstart (cluster mode)
+## Quickstart (Cluster Mode)
 
 ```bash
 export PROJECT_ID=my-project   # or rely on gcloud default
-export REGION=us-central1      # optional, this is the default
+export REGION=us-central1      # optional, default
 
-make all        # = make gke + make operator + make cluster
+make all              # = make gke + make operator + make cluster
 make status
-make password   # auth password for the 'elastic'-equivalent: user 'default'
+make verify-topology  # verify 16384 slots + distinct node & AZ per shard
+make alerts           # install GMP alerting rules
+make password         # prints the 'default' ACL password
 ```
 
-`make all` does three things:
-
-1. **`gke`** — creates a regional GKE cluster (3 zones in `us-central1`, 2
-   `c4-standard-4` nodes per zone, Workload Identity enabled) via `bin/gke.sh create`.
-2. **`operator`** — installs the redis-operator Helm chart into `ot-operators`.
-3. **`cluster`** — creates the `redis` namespace, generates a password Secret,
-   and applies `templates/redis.cluster.yml`: **3 leaders (shards) + 3
-   followers**, persistence on `redis-balanced-retain` PVCs (disks survive PVC
-   deletion), redis-exporter
-   sidecars, PodDisruptionBudgets, hard anti-affinity (one cluster pod per
-   node, so a leader never shares a node with its follower) and soft zone spread.
-
-Connect from inside the cluster (cluster-aware client required):
+Connect from inside the cluster (label client pods `app.kubernetes.io/part-of=valkey-client` so the `NetworkPolicy` admits them):
 
 ```bash
-kubectl run redis-cli --rm -it --restart=Never -n redis \
-  --image=redis:7.2-alpine -- \
-  redis-cli -c -h redis-cluster-leader -a "$(./bin/redis.sh password)"
+kubectl run valkey-cli --rm -it --restart=Never -n valkey \
+  --labels="app.kubernetes.io/part-of=valkey-client" \
+  --image=valkey/valkey:9.2.2-alpine -- \
+  valkey-cli -c -h valkey-cluster -a "$(./bin/valkey.sh password)"
 ```
 
-Application clients should use `redis-cluster-leader.redis.svc:6379` as the
+Application clients should use `valkey-cluster.valkey.svc:6379` as the cluster
 seed address with cluster mode enabled (e.g. `redis.NewClusterClient` in
-go-redis, `RedisCluster` in redis-py).
+go-redis, `ValkeyCluster` / `RedisCluster` in valkey-py).
+
+> **Pure low-latency cache profile**: persistence (AOF + RDB with
+> `no-appendfsync-on-rewrite yes`) is enabled by default. For pure in-memory
+> cache workloads, uncomment the cache profile overrides in
+> `templates/valkey.cluster.yml` (`appendonly: "no"`, `save: ""`,
+> `maxmemory: "8589934592"`, `maxmemory-policy: "allkeys-lru"`).
 
 ## Demo Mode (Low-Cost Single-Zone)
 
-For functional testing, dev, or local verification without the cost of a
-regional C4 cluster. The demo is one zonal `e2-standard-4` node in
-`us-central1-a` with `pd-balanced` disks, the operator, and a single
-standalone Redis pod (no HA, no sharding).
-
-Every command that targets the demo cluster needs `PROFILE=demo`; without it
-the scripts address the prod cluster `redis-gke`. Export it once:
+One zonal `e2-standard-4` node in `us-central1-a` with `pd-balanced` storage and
+a standalone Valkey 9.2.2 pod (no HA, no sharding, no operator required):
 
 ```bash
-export PROJECT_ID=my-project   # or rely on gcloud default
+export PROJECT_ID=my-project
 export PROFILE=demo
+
+make demo-all         # = ./bin/gke.sh create demo + deploy demo
+make status
+make password
 ```
 
-1. **Create everything** (about 10 minutes, most of it cluster creation):
-
-   ```bash
-   make demo-all   # = ./bin/gke.sh create demo + operator install + deploy demo
-   ```
-
-   `gke.sh create` also configures `kubectl` for the new cluster and applies
-   the dynamic StorageClass, so `hyperdisk-balanced` PVCs land on `pd-balanced`
-   on the E2 node.
-
-2. **Wait for Redis** to be ready, then read the password:
-
-   ```bash
-   kubectl get pods -n redis -w      # until redis-standalone-0 is 2/2 Running
-   make status
-   make password
-   ```
-
-3. **Connect** (standalone, so no `-c` cluster flag):
-
-   ```bash
-   kubectl run redis-cli --rm -it --restart=Never -n redis \
-     --image=redis:7.2-alpine -- \
-     redis-cli -h redis-standalone -a "$(./bin/redis.sh password)" ping
-   ```
-
-   In-cluster address for applications: `redis-standalone.redis.svc:6379`.
-
-4. **Stress test it** with the demo-sized config (see `stress/README.md`):
-
-   ```bash
-   make stress-build
-   make stress-run CONFIG=stress/config.demo.yaml
-   # report lands in stress/reports/<timestamp>/report.html
-   ```
-
-5. **Tear down.** Delete the Redis resources and PVCs first so the disks are
-   released, then the cluster:
-
-   ```bash
-   ./bin/redis.sh clean --purge
-   make clean                       # PROFILE=demo is still exported
-   ```
-
-## Scaling
-
-### Shards (horizontal, the cluster-mode superpower)
+Connect:
 
 ```bash
-make scale N=5        # or: ./bin/redis.sh scale 5
+kubectl run valkey-cli --rm -it --restart=Never -n valkey \
+  --image=valkey/valkey:9.2.2-alpine -- \
+  valkey-cli -h valkey-standalone -a "$(./bin/valkey.sh password)" ping
 ```
 
-This patches `spec.clusterSize`; the operator adds leader/follower pairs and
-**reshards the 16384 hash slots** onto new shards. Scale-in migrates slots off
-removed shards first. Hard anti-affinity puts every cluster pod on its own
-node, so N shards need 2×N nodes in `default-pool`: add nodes first
-(`./bin/gke.sh scale 4` = 12 nodes for N=5 or 6). `scale` and `deploy` refuse
-to run when the nodes are not there. If the backup CronJob is deployed, `scale` re-renders
-it automatically so new shards are included in the next backup. Never scale the underlying StatefulSets directly —
-that's the equivalent of editing `nodeSets.count` by hand behind ECK's back.
-Minimum is 3 shards (quorum floor).
-
-### GKE nodes
+Stress test:
 
 ```bash
-./bin/gke.sh scale 4   # nodes per zone in default-pool (regional cluster ⇒ ×3 total)
+make stress-build
+make stress-run CONFIG=stress/config.demo.yaml
 ```
 
-Only `default-pool` (the Redis nodes) is resized; the stress pool below is
-left alone.
-
-Keep the cluster autoscaler off the Redis node pool and drain nodes one at a
-time. The PDBs (`maxUnavailable: 1`) are per role, one for leaders and one for
-followers: each caps its role at one evicted pod, but together they still
-allow leader-i and follower-i to be evicted at once if two nodes drain
-concurrently, which takes shard i offline.
-
-### Vertical
-
-Edit resources/storage in `templates/redis.cluster.yml` and re-apply with
-`./bin/redis.sh deploy cluster` (it keeps the live shard count, so a previous
-`scale` is not undone). The operator performs a rolling restart,
-replicas first. Note: PVC size can only grow; `storageclass.hyperdisk.yml`
-sets `allowVolumeExpansion: true`.
-
-## Backups (RDB → GCS)
+Tear down:
 
 ```bash
-make backup-setup    # bucket + service account + Workload Identity binding
-make backup-deploy   # nightly CronJob (03:00), one RDB per shard
-make backup-run      # trigger an immediate backup
+./bin/valkey.sh clean --purge
+make destroy-cluster
+```
+
+## Scaling (Horizontal Elasticity)
+
+```bash
+make scale N=5        # or: ./bin/valkey.sh scale 5
+make verify-topology
+```
+
+- **Scale-out**: `bin/valkey.sh scale` validates cluster health and capacity against
+  the Cluster Autoscaler ceiling, then patches `spec.shards`. New pods land on
+  fresh C4 nodes auto-provisioned by CA, and `valkey-operator` rebalances slots
+  atomically via Valkey 9 `CLUSTER MIGRATESLOTS`.
+- **Scale-in**: drains slots off removed shards before deleting `ValkeyNode`s and
+  their PVCs (`persistence.reclaimPolicy: Delete`), and CA automatically reclaims
+  the resulting empty nodes. `bin/valkey.sh scale` enforces 1 shard per scale-in
+  step and >= 30% remaining memory headroom (pass `--force` only if intentional).
+- **Vertical**: edit `resources` / `persistence.size` in `templates/valkey.cluster.yml`
+  and re-run `./bin/valkey.sh deploy cluster` (preserves live `spec.shards`).
+
+## Backups & Restore (Replica-First RDB → GCS)
+
+```bash
+make backup-setup     # UBLA+PAP bucket + lifecycle + write-only GSA + Workload Identity
+make backup-deploy    # nightly CronJob (03:00 UTC)
+make backup-run       # trigger immediate backup
 ./bin/backup.sh status
+./bin/backup.sh restore gs://$PROJECT_ID-valkey-backups/<timestamp>
 ```
 
-The CronJob streams an RDB from each leader with `redis-cli --rdb` (no PVC
-access needed) and uploads to `gs://$PROJECT_ID-redis-backups/<timestamp>/`.
-This is the analog of elastic-on-gke's GCS snapshot repository, minus the
-in-product snapshot API Redis OSS doesn't have.
+## Other Topologies
 
-## Exposure and security
-
-- **In-cluster access only by default.** Unlike the Elasticsearch setup, do
-  not put Redis behind a public load balancer: cluster-mode clients must
-  reach every shard directly (they follow `MOVED` redirects), and Redis is
-  designed for trusted networks. If external access is unavoidable, use an
-  internal (VPC) load balancer per shard or a VPN/bastion.
-- Auth is enabled: a random password is generated into the `redis-secret`
-  Secret on first deploy (`./bin/redis.sh password` to read it).
-- TLS is not enabled in these templates; the operator supports it via
-  `spec.TLS` with a cert-manager–issued secret if you need it.
-
-## Other topologies
-
-| Target | Manifest | What you get | When |
+| Target | Template | Stack | When |
 |---|---|---|---|
-| `make cluster` | `redis.cluster.yml` | 3 shards + 3 replicas, sharded | Dataset > one node's RAM, horizontal scale (default) |
-| `make sentinel` | `redis.sentinel.yml` | 1 master + 2 replicas + 3 sentinels | HA only, simpler clients, multi-key ops unrestricted |
-| `make demo` | `redis.demo.yml` | 1 standalone pod | Dev/PoC |
+| `make cluster` | `templates/valkey.cluster.yml` | Official `valkey-operator` `ValkeyCluster` | Sharded dataset, horizontal elastic scale (default) |
+| `make sentinel` | `templates/valkey.sentinel.values.yml` | Official `valkey/valkey` chart (3 replicas + 3 Sentinels) | HA without sharding, multi-key ops unrestricted |
+| `make demo` | `templates/valkey.demo.values.yml` | Official `valkey/valkey` chart (standalone) | Dev/PoC |
 
-## Upgrades
-
-- **Redis version**: bump the image tag in the template and re-apply — the
-  operator rolls pods with failover, same workflow as editing `spec.version`
-  in ECK. Don't downgrade.
-- **Operator**: bump `OPERATOR_VERSION` in `bin/operator.sh`, then
-  `./bin/operator.sh upgrade` (may trigger rolling restarts).
+For Sentinel password retrieval: `./bin/valkey.sh password sentinel` (separate
+from the Valkey data password `./bin/valkey.sh password default`).
 
 ## Teardown
 
 ```bash
-./bin/redis.sh clean          # delete Redis CRs, keep data (PVCs) and secret
-./bin/redis.sh clean --purge  # also delete PVCs and secret — DATA LOSS
-make clean                    # delete the whole GKE cluster
+./bin/valkey.sh clean          # delete workloads, keep PVCs and secret
+./bin/valkey.sh clean --purge  # delete workloads, PVCs, backups, stress jobs, secret — DATA LOSS
+make destroy-cluster           # delete GKE cluster (and Cloud NAT/Router)
 ```
 
-Run `clean --purge` before `make clean`: deleting a cluster does not delete
-disks behind still-existing PVCs, and they keep billing as orphans. The cluster
-and sentinel topologies use the `redis-balanced-retain` class, so their disks
-also survive `--purge` as released PVs; delete those with `gcloud compute disks`
-once the data is no longer needed.
-
-## Mapping to elastic-on-gke
-
-| elastic-on-gke | redis-on-gke |
-|---|---|
-| ECK operator | OT-Container-Kit redis-operator |
-| `Elasticsearch` CR, `spec.nodeSets.count` | `RedisCluster` CR, `spec.clusterSize` |
-| `bin/gke.sh` create/scale | same |
-| `bin/es.sh` deploy/password | `bin/redis.sh` deploy/password |
-| `bin/glb.sh` (public HTTPS GLB) | intentionally absent — keep Redis private |
-| GCS snapshot repository | `bin/backup.sh` + RDB CronJob |
-| `make init_single/allrole/prod` | `make demo/sentinel/cluster` |
+Production topologies use `valkey-hyperdisk-retain` (`reclaimPolicy: Retain`), so
+underlying GCE disks survive `--purge` as `Released` PVs; `clean --purge` prints
+their disk handles for explicit deletion once data is no longer needed.

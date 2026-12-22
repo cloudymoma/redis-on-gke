@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source bin/config.sh
 
-AR_REPO="${AR_REPO:-redis-on-gke}"
+AR_REPO="${AR_REPO:-valkey-on-gke}"
 IMAGE_FILE="stress/.image"
 HOLD_SECONDS="${HOLD_SECONDS:-600}"
 DEADLINE_SECONDS="${DEADLINE_SECONDS:-$((3600 + HOLD_SECONDS))}"
@@ -16,6 +16,37 @@ DEADLINE_SECONDS="${DEADLINE_SECONDS:-$((3600 + HOLD_SECONDS))}"
 usage() {
     echo "Usage: $0 {build|run [config.yaml]|clean}"
     exit 1
+}
+
+wait_for_pod_running() {
+    local pod="$1"
+    local deadline=$(($(date +%s) + 600))
+    while [ "$(date +%s)" -lt "${deadline}" ]; do
+        local phase wait_reason
+        phase="$(kubectl get pod "${pod}" --namespace "${NAMESPACE}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        case "${phase}" in
+        Running | Succeeded)
+            return 0
+            ;;
+        Failed)
+            echo "ERROR: pod ${pod} entered Failed phase before streaming logs." >&2
+            kubectl logs --namespace "${NAMESPACE}" "${pod}" 2>/dev/null || true
+            return 1
+            ;;
+        esac
+        wait_reason="$(kubectl get pod "${pod}" --namespace "${NAMESPACE}" \
+            -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)"
+        case "${wait_reason}" in
+        ImagePullBackOff | ErrImagePull | CreateContainerConfigError | InvalidImageName)
+            echo "ERROR: pod ${pod} stuck in ${wait_reason}." >&2
+            kubectl describe pod "${pod}" --namespace "${NAMESPACE}" | tail -n 20 >&2
+            return 1
+            ;;
+        esac
+        sleep 2
+    done
+    echo "ERROR: timed out waiting for pod ${pod} to start." >&2
+    return 1
 }
 
 case "${1:-}" in
@@ -33,6 +64,7 @@ build)
     echo "Built ${image}"
     ;;
 run)
+    require_context
     config="${2:-stress/config.yaml}"
     [ -f "${config}" ] || {
         echo "ERROR: config file '${config}' not found" >&2
@@ -43,18 +75,17 @@ run)
         echo "ERROR: no image. Run '$0 build' first or export IMAGE=<ref>" >&2
         exit 1
     }
+
     # Placement: the Job pins itself to the dedicated stress node. Only the
-    # single-node demo cluster may run without it (sharing the Redis node).
-    # Plain assignment so set -e aborts on a kubectl failure instead of
-    # misreporting a missing pool.
+    # single-node demo cluster may run without it (sharing the Valkey node).
     stress_nodes="$(kubectl get nodes -l "cloud.google.com/gke-nodepool=${STRESS_POOL}" -o name)"
     if [ -n "${stress_nodes}" ]; then
         placement_sed='/# stress-pool:/d'
     elif [ "${PROFILE}" = "demo" ]; then
-        echo "NOTE: no '${STRESS_POOL}' node pool; the load generator shares the node with Redis."
+        echo "NOTE: no '${STRESS_POOL}' node pool; the load generator shares the node with Valkey."
         placement_sed='/# stress-pool:begin/,/# stress-pool:end/d'
     else
-        echo "ERROR: no '${STRESS_POOL}' node pool. The load generator would share CPU with a Redis pod." >&2
+        echo "ERROR: no '${STRESS_POOL}' node pool. The load generator would share CPU with a Valkey pod." >&2
         echo "Create it first: ./bin/gke.sh stress-pool create" >&2
         exit 1
     fi
@@ -65,27 +96,30 @@ run)
     mkdir -p "${dest}"
     cp "${config}" "${dest}/config.yaml"
 
-    # Tear down on every exit path (a failed kubectl cp used to leak the
-    # ConfigMap forever and the Job for its TTL).
     logs_pid=""
     tail_pid=""
     cleanup() {
         # shellcheck disable=SC2086 # empty pids must vanish, not become ""
         kill ${logs_pid} ${tail_pid} 2>/dev/null || true
-        kubectl delete job "${job}" --namespace "${NAMESPACE}" --wait=false --ignore-not-found
-        kubectl delete configmap "${job}" --namespace "${NAMESPACE}" --ignore-not-found
+        kubectl delete job "${job}" --namespace "${NAMESPACE}" --wait=false --ignore-not-found >/dev/null 2>&1 || true
+        kubectl delete configmap "${job}" --namespace "${NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
     }
     trap cleanup EXIT
+
     kubectl create configmap "${job}" --namespace "${NAMESPACE}" --from-file=config.yaml="${config}"
     kubectl label configmap "${job}" --namespace "${NAMESPACE}" app=redis-stress
     sed -e "${placement_sed}" \
         -e "s|__STRESS_POOL__|${STRESS_POOL}|g" \
+        -e "s|__STRESS_TAINT_KEY__|${STRESS_TAINT_KEY}|g" \
+        -e "s|__STRESS_TAINT_VALUE__|${STRESS_TAINT_VALUE}|g" \
+        -e "s|__STRESS_CPU__|${STRESS_CPU}|g" \
+        -e "s|__STRESS_MEMORY__|${STRESS_MEMORY}|g" \
         -e "s|__JOB_NAME__|${job}|g" \
         -e "s|__NAMESPACE__|${NAMESPACE}|g" \
         -e "s|__IMAGE__|${image}|g" \
         -e "s|__HOLD__|${HOLD_SECONDS}|g" \
         -e "s|__DEADLINE__|${DEADLINE_SECONDS}|g" \
-        -e "s|__SECRET_NAME__|${REDIS_SECRET_NAME}|g" \
+        -e "s|__SECRET_NAME__|${VALKEY_SECRET_NAME}|g" \
         -e "s|__CONFIGMAP__|${job}|g" \
         stress/k8s/job.yaml | kubectl apply -f -
 
@@ -101,41 +135,62 @@ run)
         echo "ERROR: pod for job ${job} did not appear" >&2
         exit 1
     }
-    kubectl wait pod/"${pod}" --namespace "${NAMESPACE}" --for=condition=Ready --timeout=600s
+    wait_for_pod_running "${pod}"
 
     echo "Streaming logs until the report is ready..."
-    # Stream to the file in the background and poll it. A `logs -f | sed q`
-    # pipeline blocks until the container exits after its hold sleep, and by
-    # then kubectl cp can no longer exec into the completed pod. Create the file
-    # here: the background redirection opens it in the child, which can lose
-    # the race with tail -f (exits on a missing file) and grep.
     : >"${dest}/run.log"
-    kubectl logs -f --namespace "${NAMESPACE}" "${pod}" >"${dest}/run.log" &
-    logs_pid=$!
     tail -n +1 -f "${dest}/run.log" &
     tail_pid=$!
-    while ! grep -qx 'REPORT_READY' "${dest}/run.log" && kill -0 "${logs_pid}" 2>/dev/null; do
+
+    # Reconnect `kubectl logs -f` if the API server closes a long-lived stream
+    # while the benchmark pod is still Running, so long tests are never killed.
+    while true; do
+        kubectl logs -f --namespace "${NAMESPACE}" "${pod}" >"${dest}/run.log" 2>&1 &
+        logs_pid=$!
+        while ! grep -qxE 'REPORT_READY|NO_REPORT' "${dest}/run.log" && kill -0 "${logs_pid}" 2>/dev/null; do
+            sleep 2
+        done
+        if grep -qxE 'REPORT_READY|NO_REPORT' "${dest}/run.log"; then
+            break
+        fi
+        wait "${logs_pid}" 2>/dev/null || true
+        logs_pid=""
+        phase="$(kubectl get pod "${pod}" --namespace "${NAMESPACE}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        if [ "${phase}" != "Running" ]; then
+            break
+        fi
+        echo "NOTE: log stream disconnected while pod is still Running; reattaching..." >&2
         sleep 2
     done
-    sleep 1 # let tail print the last lines
-    kill "${logs_pid}" "${tail_pid}" 2>/dev/null || true
-    wait "${logs_pid}" "${tail_pid}" 2>/dev/null || true
+
+    sleep 1 # let tail print final lines
+    # shellcheck disable=SC2086
+    kill ${logs_pid} ${tail_pid} 2>/dev/null || true
+    # shellcheck disable=SC2086
+    wait ${logs_pid} ${tail_pid} 2>/dev/null || true
     logs_pid=""
     tail_pid=""
-    grep -qx 'REPORT_READY' "${dest}/run.log" || {
-        echo "ERROR: log stream ended before REPORT_READY; see ${dest}/run.log" >&2
+
+    rc="$(grep -oE '^EXIT_CODE=[0-9]+' "${dest}/run.log" | tail -n 1 | cut -d= -f2 || true)"
+
+    if grep -qx 'NO_REPORT' "${dest}/run.log"; then
+        echo "ERROR: redis-stress exited with code ${rc:-unknown} before writing a report; see ${dest}/run.log" >&2
+        exit "${rc:-1}"
+    fi
+    if ! grep -qx 'REPORT_READY' "${dest}/run.log"; then
+        echo "ERROR: pod exited before REPORT_READY (exit code ${rc:-unknown}); see ${dest}/run.log" >&2
         exit 1
-    }
+    fi
 
     kubectl cp "${NAMESPACE}/${pod}:out/report.html" "${dest}/report.html"
     kubectl cp "${NAMESPACE}/${pod}:out/report.json" "${dest}/report.json"
 
-    rc="$(grep -oE '^EXIT_CODE=[0-9]+' "${dest}/run.log" | tail -n 1 | cut -d= -f2 || true)"
     echo
     echo "Report: ${dest}/report.html (redis-stress exit code ${rc:-unknown})"
     [ "${rc:-1}" = "0" ] || exit 1
     ;;
 clean)
+    require_context
     kubectl delete job --namespace "${NAMESPACE}" -l app=redis-stress --ignore-not-found
     kubectl delete configmap --namespace "${NAMESPACE}" -l app=redis-stress --ignore-not-found
     ;;

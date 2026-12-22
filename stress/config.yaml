@@ -1,10 +1,13 @@
-# redis-stress configuration. Every field is optional; these are the defaults
-# tuned for the cluster topology in this repo. See stress/README.md.
+# redis-stress configuration tuned for Valkey Cluster (templates/valkey.cluster.yml).
+# Every field is optional; see stress/README.md.
 target:
-  mode: cluster                  # cluster | standalone | sentinel
-  addrs: ["redis-cluster-leader:6379"]   # same namespace as the Job; no namespace suffix
-  password_env: REDIS_PASSWORD   # injected from the redis-secret Secret by k8s/job.yaml
+  mode: cluster                       # cluster | standalone | sentinel
+  addrs: ["valkey-cluster:6379"]      # operator headless Service in same namespace
+  password_env: VALKEY_PASSWORD       # injected from valkey-secret key `default`
   tls: false
+  max_retries: 3                      # -1 disables retries
+  read_only: false                    # true allows routing GETs to replicas
+  route_by_latency: false
   dial_timeout: 5s
   read_timeout: 2s
 
@@ -16,12 +19,12 @@ workload:
   read_ratio: 0.8
   key_space: 1000000
   key_prefix: "stress:"
-  key_distribution: uniform      # uniform | zipfian (set zipf_s > 1)
+  key_distribution: uniform           # uniform | zipfian (set zipf_s > 1)
   zipf_s: 1.1
   value_size: 256
   ttl: 0
   preload: true
-  rate_limit: 0                  # ops/sec, 0 = unlimited
+  rate_limit: 0                       # ops/sec (open-loop, no Coordinated Omission); 0 = unlimited
 
 metrics:
   interval: 1s
@@ -29,4 +32,4 @@ metrics:
   percentiles: [50, 90, 95, 99, 99.9]
 
 report:
-  title: "redis-cluster 3 shards, 100 clients, 80/20 GET/SET"
+  title: "valkey-cluster 9.2 (3 shards, 100 clients, 80/20 GET/SET)"

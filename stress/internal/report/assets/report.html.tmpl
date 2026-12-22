@@ -13,7 +13,7 @@ main{max-width:1200px;margin:0 auto;padding:24px 20px 48px}
 h1{font-size:22px;font-weight:600;margin:0 0 4px}
 h2{font-size:15px;font-weight:600;margin:28px 0 10px;color:var(--ink)}
 .sub{color:var(--ink2);margin:0 0 20px}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
 .tile{background:var(--surface);border:1px solid var(--ring);border-radius:8px;padding:12px 14px}
 .tile .k{font-size:12px;color:var(--muted);margin-bottom:4px}
 .tile .v{font-size:22px;font-weight:600}
@@ -40,15 +40,15 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 <h2>Client side</h2>
 <div class="grid2">
   <div class="card"><h3>Throughput (ops/s)</h3><div class="plot"><canvas id="throughput"></canvas></div></div>
-  <div class="card"><h3>Latency percentiles, all commands (ms)</h3><div class="plot"><canvas id="latency"></canvas></div><p class="note" id="pipelineNote"></p></div>
-  <div class="card"><h3>Latency distribution (share of commands)</h3><div class="plot"><canvas id="histogram"></canvas></div></div>
+  <div class="card"><h3>Latency percentiles, all commands (ms)</h3><div class="plot"><canvas id="latency"></canvas></div><p class="note" id="latencyNote"></p></div>
+  <div class="card"><h3>Latency distribution (share of round trips)</h3><div class="plot"><canvas id="histogram"></canvas></div></div>
   <div class="card"><h3>Errors per interval</h3><div class="plot"><canvas id="errors"></canvas></div><div id="errorTable"></div></div>
 </div>
 
 <h2>Server side</h2>
 <div class="grid2">
   <div class="card"><h3>Ops/s per node (INFO)</h3><div class="plot"><canvas id="nodeOps"></canvas></div></div>
-  <div class="card"><h3>Keys per node (DBSIZE, last sample)</h3><div class="plot"><canvas id="nodeKeys"></canvas></div></div>
+  <div class="card"><h3>Keys per node (last sample)</h3><div class="plot"><canvas id="nodeKeys"></canvas></div></div>
   <div class="card"><h3>Used memory per node (MiB)</h3><div class="plot"><canvas id="nodeMem"></canvas></div></div>
   <div class="card"><h3>Connected clients per node</h3><div class="plot"><canvas id="nodeClients"></canvas></div></div>
   <div class="card"><h3>Keyspace hit ratio per node</h3><div class="plot"><canvas id="hitRatio"></canvas></div></div>
@@ -99,16 +99,18 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
     ['p99', fmt(ms(S.p99_us), 2), 'ms'],
     ['p99.9', fmt(ms(S.p999_us), 2), 'ms'],
     ['Max', fmt(ms(S.max_us), 1), 'ms'],
+    ['Max fork', fmt(ms(S.max_fork_us || 0), 2), 'ms'],
+    ['Failovers', fmt(S.failovers || 0), ''],
     ['Errors', `${fmt(S.total_errors)} <span class="u">(${fmt(S.error_rate * 100, 3)}%)</span>`, ''],
     ['Hit ratio', S.hit_ratio < 0 ? 'n/a' : fmt(S.hit_ratio * 100, 1), S.hit_ratio < 0 ? '' : '%'],
     ['Preload', fmt(M.preload_s, 1), 's'],
   ];
   document.getElementById('tiles').innerHTML = tiles.map(([k, v, u]) =>
     `<div class="tile"><div class="k">${k}</div><div class="v">${v}<span class="u">${u}</span></div></div>`).join('');
-  if (W.pipeline > 1) {
-    document.getElementById('pipelineNote').textContent =
-      `pipeline=${W.pipeline}: each latency is one round trip of ${W.pipeline} commands.`;
-  }
+  const notes = [];
+  if (W.pipeline > 1) notes.push(`pipeline=${W.pipeline}: each latency sample is one round trip of ${W.pipeline} commands.`);
+  if (W.rate_limit > 0) notes.push(`rate_limit=${fmt(W.rate_limit)} ops/s: open-loop latency includes queueing delay (Coordinated Omission corrected).`);
+  document.getElementById('latencyNote').textContent = notes.join(' ');
 
   const base = (extra) => ({
     responsive: true, maintainAspectRatio: false, animation: false,
@@ -144,8 +146,8 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   new Chart(document.getElementById('histogram'), {
     type: 'bar',
     data: { labels: hist.map(bucketLabel), datasets: [{ label: 'share', data: hist.map(b => b.count / histTotal * 100), backgroundColor: P[0], borderRadius: 4, maxBarThickness: 28 }] },
-    options: base({ plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${fmt(c.parsed.y, 2)}% of commands` } } },
-      scales: { x: { grid: { display: false } }, y: { beginAtZero: true, title: { display: true, text: '% of commands' } } } }),
+    options: base({ plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${fmt(c.parsed.y, 2)}% of round trips` } } },
+      scales: { x: { grid: { display: false } }, y: { beginAtZero: true, title: { display: true, text: '% of round trips' } } } }),
   });
 
   const errClasses = ['timeout', 'connection', 'cluster', 'oom', 'other'].filter(k => snaps.some(s => (s.errors || {})[k]));
@@ -175,8 +177,10 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
     data: { datasets: nodes.map((n, i) => {
       const ok = n.samples.filter(s => !s.err), pts = [];
       for (let j = 1; j < ok.length; j++) {
-        const dh = ok[j].fields.keyspace_hits - ok[j - 1].fields.keyspace_hits, dm = ok[j].fields.keyspace_misses - ok[j - 1].fields.keyspace_misses;
-        if (dh + dm > 0) pts.push({ x: elapsed(ok[j].at), y: dh / (dh + dm) * 100 });
+        const prev = ok[j - 1].fields, curr = ok[j].fields;
+        if (prev.run_id && curr.run_id && prev.run_id !== curr.run_id) continue;
+        const dh = curr.keyspace_hits - prev.keyspace_hits, dm = curr.keyspace_misses - prev.keyspace_misses;
+        if (dh >= 0 && dm >= 0 && dh + dm > 0) pts.push({ x: elapsed(ok[j].at), y: dh / (dh + dm) * 100 });
       }
       return { label: n.addr, data: pts, borderColor: P[i % P.length], backgroundColor: P[i % P.length] };
     }) },
@@ -188,9 +192,16 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
     options: base({ plugins: { legend: { display: false } }, scales: { x: { grid: { display: false } }, y: { beginAtZero: true } } }),
   });
   document.getElementById('nodeTable').innerHTML = nodes.length
-    ? '<table><tr><th>node</th><th>role</th><th class="n">keys</th><th class="n">mem MiB</th><th class="n">clients</th><th class="n">samples</th></tr>' +
-      nodes.map(n => { const ok = n.samples.filter(s => !s.err), l = ok.length ? ok[ok.length - 1].fields : {};
-        return `<tr><td><code>${esc(n.addr)}</code></td><td>${esc(n.role || '')}</td><td class="n">${fmt(l.keys)}</td><td class="n">${fmt((l.used_memory || 0) / 1048576, 1)}</td><td class="n">${fmt(l.connected_clients)}</td><td class="n">${n.samples.length}</td></tr>`; }).join('') + '</table>'
+    ? '<table><tr><th>node</th><th>role</th><th class="n">keys</th><th class="n">mem / rss MiB</th><th class="n">frag</th><th class="n">max fork ms</th><th class="n">replicas</th><th class="n">clients</th></tr>' +
+      nodes.map(n => {
+        const ok = n.samples.filter(s => !s.err);
+        const l = ok.length ? ok[ok.length - 1].fields : {};
+        const maxFork = ok.reduce((m, s) => Math.max(m, s.fields.latest_fork_usec || 0), 0);
+        return `<tr><td><code>${esc(n.addr)}</code></td><td>${esc(n.role || '')}</td><td class="n">${fmt(l.keys)}</td>` +
+          `<td class="n">${fmt((l.used_memory || 0) / 1048576, 1)} / ${fmt((l.used_memory_rss || 0) / 1048576, 1)}</td>` +
+          `<td class="n">${fmt(l.mem_fragmentation_ratio || 0, 2)}</td><td class="n">${fmt(ms(maxFork), 2)}</td>` +
+          `<td class="n">${fmt(l.connected_replicas || 0)}</td><td class="n">${fmt(l.connected_clients || 0)}</td></tr>`;
+      }).join('') + '</table>'
     : '<p class="note">No server samples (INFO unavailable).</p>';
 
   // Config echo

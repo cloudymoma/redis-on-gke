@@ -1,0 +1,188 @@
+# HA without sharding: 3-node Valkey 9.2 replication + 3-node Sentinel quorum
+# using the official valkey/valkey Helm chart (1.1.1).
+# Placeholders (__X__) are rendered by bin/valkey.sh deploy sentinel.
+fullnameOverride: valkey-sentinel
+
+image:
+  registry: docker.io
+  repository: valkey/valkey
+  tag: "__VALKEY_TAG__"
+  pullPolicy: IfNotPresent
+
+terminationGracePeriodSeconds: 60
+
+podAnnotations:
+  cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+podSecurityContext:
+  fsGroup: 1000
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+  sysctls:
+    - name: net.core.somaxconn
+      value: "32768"
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+
+# Guaranteed QoS (requests == limits across valkey, init, and metrics containers).
+resources:
+  requests:
+    cpu: "3"
+    memory: 10Gi
+  limits:
+    cpu: "3"
+    memory: 10Gi
+
+initResources:
+  requests:
+    cpu: "3"
+    memory: 10Gi
+  limits:
+    cpu: "3"
+    memory: 10Gi
+
+persistence:
+  enabled: true
+  size: 30Gi
+  storageClass: valkey-hyperdisk-retain
+
+auth:
+  enabled: true
+  usersExistingSecret: __SECRET_NAME__
+  aclUsers:
+    default:
+      permissions: "~* &* +@all"
+      passwordKey: default
+
+replica:
+  enabled: true
+  replicas: 3
+  replicationUser: default
+  disklessSync: true
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Delete
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Hard anti-affinity per node + zone spread for Valkey data pods.
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchLabels:
+            app.kubernetes.io/instance: valkey-sentinel
+            app.kubernetes.io/component: valkey
+        topologyKey: kubernetes.io/hostname
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: valkey-sentinel
+              app.kubernetes.io/component: valkey
+          topologyKey: topology.kubernetes.io/zone
+
+sentinel:
+  enabled: true
+  replicas: 3
+  port: 26379
+  masterSet: mymaster
+  quorum: 2
+  downAfterMilliseconds: 5000
+  failoverTimeout: 60000
+  parallelSyncs: 1
+  # Dedicated Sentinel auth password (separate from Valkey data password).
+  existingSecret: __SECRET_NAME__
+  passwordKey: sentinel
+  preStopFailover: true
+  preStopFailoverTimeoutSeconds: 20
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: valkey-sentinel
+              app.kubernetes.io/component: sentinel
+          topologyKey: kubernetes.io/hostname
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/instance: valkey-sentinel
+                app.kubernetes.io/component: sentinel
+            topologyKey: topology.kubernetes.io/zone
+
+networkPolicy:
+  enabled: true
+  allowExternal: false
+  allowExternalEgress: false
+  extraIngress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: valkey-client
+      ports:
+        - protocol: TCP
+          port: 6379
+
+metrics:
+  enabled: true
+  exporter:
+    port: 9121
+    image:
+      registry: ghcr.io
+      repository: oliver006/redis_exporter
+      tag: "__EXPORTER_TAG__"
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+# Valkey 9.2 bare-metal performance & durability tuning.
+extraConfig: |
+  maxmemory 6442450944
+  maxmemory-policy noeviction
+  io-threads 3
+  appendonly yes
+  appendfsync everysec
+  no-appendfsync-on-rewrite yes
+  auto-aof-rewrite-percentage 100
+  auto-aof-rewrite-min-size 256mb
+  save 900 1 300 10 60 10000
+  repl-backlog-size 128mb
+  client-output-buffer-limit replica 512mb 128mb 60
+  lazyfree-lazy-eviction yes
+  lazyfree-lazy-expire yes
+  lazyfree-lazy-server-del yes
+  replica-lazy-flush yes
+  tcp-backlog 32768
+  tcp-keepalive 60
+  activedefrag yes

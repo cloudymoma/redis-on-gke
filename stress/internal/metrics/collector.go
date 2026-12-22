@@ -13,7 +13,7 @@ import (
 	"redis-stress/internal/workload"
 )
 
-// OpAll is the pseudo-op holding latencies of every command type merged.
+// OpAll is the pseudo-op holding latencies of every command/round-trip merged.
 const OpAll workload.Op = "ALL"
 
 // AbortAfterEmptyIntervals is how many consecutive intervals with errors and
@@ -70,18 +70,31 @@ func newHist() *hdrhistogram.Histogram {
 	return hdrhistogram.New(minLatencyMicros, maxLatencyMicros, sigFigs)
 }
 
+func clampMicros(d time.Duration) int64 {
+	v := d.Microseconds()
+	if v < minLatencyMicros {
+		return minLatencyMicros
+	}
+	if v > maxLatencyMicros {
+		return maxLatencyMicros
+	}
+	return v
+}
+
 type workerRecorder struct {
-	mu   sync.Mutex
-	hist map[workload.Op]*hdrhistogram.Histogram
-	ops  map[workload.Op]int64
-	errs map[ErrorClass]int64
+	mu      sync.Mutex
+	hist    map[workload.Op]*hdrhistogram.Histogram
+	allHist *hdrhistogram.Histogram
+	ops     map[workload.Op]int64
+	errs    map[ErrorClass]int64
 }
 
 func newWorkerRecorder() *workerRecorder {
 	return &workerRecorder{
-		hist: map[workload.Op]*hdrhistogram.Histogram{workload.OpGet: newHist(), workload.OpSet: newHist()},
-		ops:  map[workload.Op]int64{},
-		errs: map[ErrorClass]int64{},
+		hist:    map[workload.Op]*hdrhistogram.Histogram{workload.OpGet: newHist(), workload.OpSet: newHist()},
+		allHist: newHist(),
+		ops:     map[workload.Op]int64{},
+		errs:    map[ErrorClass]int64{},
 	}
 }
 
@@ -93,18 +106,49 @@ func (w *workerRecorder) Record(op workload.Op, latency time.Duration, err error
 		return
 	}
 	w.ops[op]++
-	v := latency.Microseconds()
-	if v < minLatencyMicros {
-		v = minLatencyMicros
-	}
-	if v > maxLatencyMicros {
-		v = maxLatencyMicros
-	}
+	v := clampMicros(latency)
 	_ = w.hist[op].RecordValue(v)
+	_ = w.allHist.RecordValue(v)
 }
 
-// drainInto merges and resets this worker's data. Nil maps discard.
-func (w *workerRecorder) drainInto(hists map[workload.Op]*hdrhistogram.Histogram, ops map[workload.Op]int64, errs map[ErrorClass]int64) {
+// RecordBatch counts every command's success/error individually while recording
+// the pipeline round-trip latency once in the overall histogram (and once per
+// successful op class present in the batch) so pipeline > 1 does not inflate
+// sample counts or distort percentile weighting.
+func (w *workerRecorder) RecordBatch(ops []workload.Op, errs []error, latency time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var sawGet, sawSet bool
+	for i, op := range ops {
+		var err error
+		if i < len(errs) {
+			err = errs[i]
+		}
+		if err != nil {
+			w.errs[Classify(err)]++
+			continue
+		}
+		w.ops[op]++
+		if op == workload.OpGet {
+			sawGet = true
+		} else if op == workload.OpSet {
+			sawSet = true
+		}
+	}
+	if sawGet || sawSet {
+		v := clampMicros(latency)
+		_ = w.allHist.RecordValue(v)
+		if sawGet {
+			_ = w.hist[workload.OpGet].RecordValue(v)
+		}
+		if sawSet {
+			_ = w.hist[workload.OpSet].RecordValue(v)
+		}
+	}
+}
+
+// drainInto merges and resets this worker's data. Nil maps/histograms discard.
+func (w *workerRecorder) drainInto(hists map[workload.Op]*hdrhistogram.Histogram, all *hdrhistogram.Histogram, ops map[workload.Op]int64, errs map[ErrorClass]int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for op, h := range w.hist {
@@ -113,6 +157,10 @@ func (w *workerRecorder) drainInto(hists map[workload.Op]*hdrhistogram.Histogram
 		}
 		h.Reset()
 	}
+	if all != nil {
+		all.Merge(w.allHist)
+	}
+	w.allHist.Reset()
 	for op, n := range w.ops {
 		if ops != nil {
 			ops[op] += n
@@ -176,7 +224,7 @@ func (c *Collector) Enable(now time.Time) {
 
 func (c *Collector) discard() {
 	for _, w := range c.workers {
-		w.drainInto(nil, nil, nil)
+		w.drainInto(nil, nil, nil, nil)
 	}
 }
 
@@ -186,8 +234,9 @@ func (c *Collector) Tick(now time.Time) bool {
 	return c.tick(now, false)
 }
 
-// Flush waits for the background ticker (if running) and drains any
+// Flush waits for the background ticker (if running) to stop and drains any
 // observations recorded after the last tick, bypassing the interval debounce.
+// Call Flush after workers have exited so there is a single clean final flush.
 func (c *Collector) Flush(now time.Time) {
 	c.wg.Wait()
 	c.tick(now, true)
@@ -208,10 +257,11 @@ func (c *Collector) tick(now time.Time, final bool) bool {
 		return false
 	}
 	interval := map[workload.Op]*hdrhistogram.Histogram{workload.OpGet: newHist(), workload.OpSet: newHist()}
+	all := newHist()
 	ops := map[workload.Op]int64{}
 	errs := map[ErrorClass]int64{}
 	for _, w := range c.workers {
-		w.drainInto(interval, ops, errs)
+		w.drainInto(interval, all, ops, errs)
 	}
 	var totalOps, totalErrs int64
 	for _, n := range ops {
@@ -224,12 +274,10 @@ func (c *Collector) tick(now time.Time, final bool) bool {
 		return false
 	}
 
-	all := newHist()
 	subSeconds := now.Sub(c.lastTick).Seconds()
 	c.lastTick = now
 	for op, h := range interval {
 		c.cumulative[op].Merge(h)
-		all.Merge(h)
 	}
 	c.cumulativeAll.Merge(all)
 	for op, n := range ops {
@@ -283,8 +331,9 @@ func (c *Collector) tick(now time.Time, final bool) bool {
 	return false
 }
 
-// Start ticks every cfg.Interval until ctx is done, then takes a final tick.
-// onAbort is called once if the early-abort condition is met.
+// Start ticks every cfg.Interval until ctx is done. Callers must call Flush
+// after workers exit to drain trailing observations once (avoiding double final
+// ticks racing with in-flight worker requests).
 func (c *Collector) Start(ctx context.Context, onAbort func()) {
 	c.wg.Add(1)
 	go func() {
@@ -298,7 +347,6 @@ func (c *Collector) Start(ctx context.Context, onAbort func()) {
 					onAbort()
 				}
 			case <-ctx.Done():
-				c.tick(time.Now(), true)
 				return
 			}
 		}

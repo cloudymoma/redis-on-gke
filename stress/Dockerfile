@@ -9,6 +9,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 # alpine (not scratch) on purpose: the Job wrapper needs sh + sleep, and
 # kubectl cp needs tar in the container.
 FROM alpine:3.21
+WORKDIR /
 RUN adduser -D -u 1000 stress
 COPY --from=build /redis-stress /redis-stress
 USER 1000

@@ -1,0 +1,79 @@
+# Default-deny NetworkPolicy for ValkeyCluster pods (enforced by GKE Dataplane V2).
+# - cluster-bus (16379) is unauthenticated in Valkey Cluster and is strictly
+#   restricted to the cluster's own pods.
+# - client (6379) admits cluster peers, the official valkey-operator, and pods
+#   labelled `app.kubernetes.io/part-of: valkey-client` (applications, backup,
+#   and stress jobs).
+# - metrics (9121) admits GKE Managed Service for Prometheus scrapers.
+# Placeholders (__X__) are rendered by bin/valkey.sh deploy cluster.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: valkey-cluster-netpol
+  namespace: __NAMESPACE__
+spec:
+  podSelector:
+    matchLabels:
+      valkey.io/cluster: cluster
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Cluster peers: client port (replication) + cluster-bus (gossip/failover).
+    - from:
+        - podSelector:
+            matchLabels:
+              valkey.io/cluster: cluster
+      ports:
+        - protocol: TCP
+          port: client
+        - protocol: TCP
+          port: cluster-bus
+    # Official valkey-operator controller pods for reconciliation.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: __OPERATOR_NAMESPACE__
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: valkey-operator
+      ports:
+        - protocol: TCP
+          port: client
+    # Authorized clients in any namespace (label client pods with valkey-client).
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: valkey-client
+      ports:
+        - protocol: TCP
+          port: client
+    # Metrics exporter scraping (port 9121).
+    - ports:
+        - protocol: TCP
+          port: metrics
+  egress:
+    # Cluster peers: replication + cluster bus.
+    - to:
+        - podSelector:
+            matchLabels:
+              valkey.io/cluster: cluster
+      ports:
+        - protocol: TCP
+          port: client
+        - protocol: TCP
+          port: cluster-bus
+    # Cluster DNS (kube-dns) + GKE NodeLocal DNSCache (169.254.20.10).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

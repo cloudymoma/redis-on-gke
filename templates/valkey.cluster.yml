@@ -1,0 +1,156 @@
+# Valkey Cluster mode (sharded): managed by the official valkey-io/valkey-operator.
+# Scale shards with: ./bin/valkey.sh scale <n>  (Valkey 9 atomic CLUSTER MIGRATESLOTS)
+# Placeholders (__X__) are rendered by bin/valkey.sh deploy.
+#
+# Service created by operator: valkey-cluster.<namespace>.svc:6379 (headless)
+# Pods created by operator:    valkey-cluster-<shard>-<node>-0
+---
+apiVersion: valkey.io/v1alpha1
+kind: ValkeyCluster
+metadata:
+  name: cluster
+spec:
+  shards: 3
+  replicasPerShard: 1
+  image: __VALKEY_IMAGE__
+  workloadType: StatefulSet
+
+  # Must exceed graceful CLUSTER FAILOVER time so rolling updates and node
+  # drains hand off each primary cleanly before SIGKILL.
+  terminationGracePeriodSeconds: 60
+
+  # Single cluster-wide PDB managed by the operator (prevents concurrent
+  # primary + replica eviction across shards during voluntary disruptions).
+  podDisruptionBudget:
+    mode: Cluster
+
+  # Announce stable per-pod DNS names under the headless Service so pod IP
+  # changes across restarts never break cluster gossip or client routing.
+  networking:
+    discovery:
+      preferredEndpointType: Hostname
+
+  # Single Hyperdisk Balanced PVC per ValkeyNode (no separate nodeConf disk).
+  # reclaimPolicy: Delete cleans up drained shard PVCs on scale-in to prevent
+  # stale nodes.conf on subsequent scale-out; the StorageClass keeps Retain on
+  # the underlying GCE Hyperdisk as a final data-loss safeguard.
+  persistence:
+    size: 30Gi
+    storageClassName: valkey-hyperdisk-retain
+    reclaimPolicy: Delete
+
+  # Guaranteed QoS (requests == limits, integer CPU) + node cpuManagerPolicy: static
+  # pins 3 exclusive physical cores per Valkey pod on c4-standard-4 (4 vCPU / 16 GiB).
+  # The operator's server-init container mirrors these resources automatically.
+  resources:
+    requests:
+      cpu: "3"
+      memory: 10Gi
+    limits:
+      cpu: "3"
+      memory: 10Gi
+
+  exporter:
+    enabled: true
+    image: __EXPORTER_IMAGE__
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+
+  # Prevent GKE Cluster Autoscaler from evicting live Valkey pods while still
+  # allowing CA to scale up new nodes on shard scale-out and reclaim empty nodes
+  # automatically after shard scale-in.
+  podMetadata:
+    annotations:
+      cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+    # net.core.somaxconn is netns-scoped; set here to match Valkey tcp-backlog.
+    sysctls:
+      - name: net.core.somaxconn
+        value: "32768"
+
+  # Placement guarantees:
+  # - Node axis: hard podAntiAffinity guarantees strictly 1 Valkey pod per node
+  #   on any machine size, so scale-out pods stay Pending and trigger GKE Cluster
+  #   Autoscaler cleanly instead of stacking onto occupied nodes.
+  # - Zone axis: every shard's primary and replica are strictly in DIFFERENT AZs
+  #   (0% single-AZ shard loss probability); primaries spread across all 3 AZs.
+  scheduling:
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                valkey.io/cluster: cluster
+            topologyKey: kubernetes.io/hostname
+    zone:
+      spread:
+        shard:
+          mode: Required
+        primaries:
+          mode: Preferred
+        pods:
+          mode: Disabled
+
+  # ACL authentication: default user backed by Kubernetes Secret, plus automatic
+  # 30-day rotation for operator system users (_operator, _replication, _exporter).
+  acl:
+    systemUsers:
+      passwordRotation:
+        intervalDays: 30
+    users:
+      - name: default
+        state: Enabled
+        password:
+          type: Secret
+          secret:
+            name: __SECRET_NAME__
+            keys: ["default"]
+        permissions: "~* &* +@all"
+
+  # Valkey 9.2 bare-metal performance & durability tuning.
+  #
+  # Pure low-latency cache profile override (if persistence is not required):
+  #   appendonly: "no"
+  #   save: ""
+  #   maxmemory: "8589934592"      # 8 GiB (80% of 10 GiB limit)
+  #   maxmemory-policy: "allkeys-lru"
+  config:
+    maxmemory: "6442450944"        # 6 GiB (60% of 10 GiB limit; COW headroom for BGSAVE/AOF)
+    maxmemory-policy: "noeviction"
+    io-threads: "3"                # Valkey 8/9 async multi-threaded read+write I/O on 3 pinned cores
+    appendonly: "yes"
+    appendfsync: "everysec"
+    no-appendfsync-on-rewrite: "yes"
+    auto-aof-rewrite-percentage: "100"
+    auto-aof-rewrite-min-size: "256mb"
+    save: "900 1 300 10 60 10000"
+    repl-diskless-sync: "yes"
+    repl-diskless-sync-delay: "2"
+    repl-backlog-size: "128mb"
+    client-output-buffer-limit: "replica 512mb 128mb 60"
+    lazyfree-lazy-eviction: "yes"
+    lazyfree-lazy-expire: "yes"
+    lazyfree-lazy-server-del: "yes"
+    replica-lazy-flush: "yes"
+    tcp-backlog: "32768"
+    tcp-keepalive: "60"
+    activedefrag: "yes"
+    cluster-node-timeout: "5000"
