@@ -15,6 +15,14 @@ podSecurityContext:
   runAsGroup: 1000
   seccompProfile:
     type: RuntimeDefault
+  # net.ipv4.tcp_rmem and net.ipv4.tcp_wmem are netns-scoped on Linux (safe
+  # sysctls on K8s 1.32+, also allowlisted via gke.system-pool-config.yml for
+  # GKE 1.31 compatibility).
+  sysctls:
+    - name: net.ipv4.tcp_rmem
+      value: "4096 87380 16777216"
+    - name: net.ipv4.tcp_wmem
+      value: "4096 65536 16777216"
 
 securityContext:
   allowPrivilegeEscalation: false

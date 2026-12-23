@@ -64,6 +64,7 @@ create)
         --enable-dataplane-v2
         --enable-managed-prometheus
         --workload-pool="${PROJECT_ID}.svc.id.goog"
+        --system-config-from-file templates/gke.system-pool-config.yml
         --max-surge-upgrade 1
         --max-unavailable-upgrade 0
         --maintenance-window-start "${MAINT_WINDOW_START}"

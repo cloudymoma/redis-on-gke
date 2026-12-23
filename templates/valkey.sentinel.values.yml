@@ -20,9 +20,16 @@ podSecurityContext:
   runAsGroup: 1000
   seccompProfile:
     type: RuntimeDefault
+  # net.core.somaxconn, net.ipv4.tcp_rmem, and net.ipv4.tcp_wmem are
+  # netns-scoped on Linux; set here so each pod gets the full 32768 backlog
+  # and 16 MiB TCP auto-tuning ceiling inside its own netns.
   sysctls:
     - name: net.core.somaxconn
       value: "32768"
+    - name: net.ipv4.tcp_rmem
+      value: "4096 87380 16777216"
+    - name: net.ipv4.tcp_wmem
+      value: "4096 65536 16777216"
 
 securityContext:
   allowPrivilegeEscalation: false

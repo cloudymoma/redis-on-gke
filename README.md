@@ -23,7 +23,7 @@ horizontal elasticity** on GKE.
   - **Node system config** ([templates/gke.node-system-config.yml](templates/gke.node-system-config.yml)):
     disables Transparent Huge Pages (`TRANSPARENT_HUGEPAGE_ENABLED_NEVER` /
     `DEFRAG_NEVER`), sets `vm.overcommit_memory=1`, `cpuManagerPolicy: static`,
-    `cpuCFSQuota: false`, `allowedUnsafeSysctls: [net.core.somaxconn]`,
+    `cpuCFSQuota: false`, `allowedUnsafeSysctls: [net.core.somaxconn, net.ipv4.tcp_rmem, net.ipv4.tcp_wmem]`,
     `diskIoScheduler.nodeAttachedDiskIoScheduler: none`, and TCP/socket backlog
     tuning.
   - **Guaranteed QoS + exclusive CPU pinning**: each Valkey pod gets `3` integer
@@ -31,8 +31,9 @@ horizontal elasticity** on GKE.
     nodes (1 Valkey pod/node via hard `podAntiAffinity`).
   - **Valkey 9.2.2 tuning**: async multi-threaded `io-threads 3`,
     `no-appendfsync-on-rewrite yes`, `repl-backlog-size 128mb`, `lazyfree-*`,
-    `activedefrag yes`, `tcp-backlog 32768` (paired with pod
-    `net.core.somaxconn=32768`), and `GKE Dataplane V2` (eBPF).
+    `activedefrag yes`, `tcp-backlog 32768` (paired with pod-netns
+    `net.core.somaxconn=32768` and 16 MiB `net.ipv4.tcp_rmem`/`tcp_wmem`), and
+    `GKE Dataplane V2` (eBPF).
 - **Multi-AZ HA or Single-Zone Ultra-Low-Latency (`SINGLE_ZONE=true`)**:
   - **Default (Multi-AZ)**: regional GKE cluster across 3 zones with
     `scheduling.zone.spread.shard: Required` (0% single-AZ shard loss), verified
@@ -89,6 +90,7 @@ horizontal elasticity** on GKE.
 │   └── chaos.sh                           # live graceful/hard failover & node-drain chaos drills
 ├── templates/
 │   ├── gke.node-system-config.yml         # kubelet static CPU, no-THP, allowedUnsafeSysctls, NVMe I/O
+│   ├── gke.system-pool-config.yml         # minimal sysctl allowlist for default-pool & demo pool
 │   ├── tls.certificates.yml               # cert-manager CA Issuer + auto-rotated valkey-tls Certificate
 │   ├── operator.values.yml                # HA valkey-operator values (GKE API 443 + NodeLocal DNS)
 │   ├── valkey.cluster.yml                 # PRIMARY: ValkeyCluster (3 shards + 3 replicas)

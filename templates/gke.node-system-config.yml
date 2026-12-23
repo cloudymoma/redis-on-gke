@@ -6,8 +6,10 @@
 # - vm.overcommit_memory requires machines with >= 15 GiB RAM (c4-standard-4 = 16 GiB).
 # - On multi-NUMA C4 shapes (>= 48 vCPU), change topologyManager.policy to
 #   `single-numa-node` so each Valkey pod stays inside one NUMA domain.
-# - net.core.somaxconn is network-namespace-scoped on Linux, so it is also set
-#   inside podSecurityContext.sysctls on Valkey pods.
+# - net.core.somaxconn, net.ipv4.tcp_rmem, and net.ipv4.tcp_wmem are
+#   network-namespace-scoped on Linux, so setting them on the host alone only
+#   affects init_net. They are also set inside podSecurityContext.sysctls on
+#   Valkey pods and allowlisted here for GKE 1.31+ compatibility.
 # - Graceful shutdown on on-demand Standard nodes is governed by each pod's
 #   terminationGracePeriodSeconds (60s) + Cluster PDB (GKE restricts kubelet
 #   shutdownGracePeriodSeconds to Spot/preemptible pools).
@@ -16,6 +18,8 @@ kubeletConfig:
   cpuCFSQuota: false
   allowedUnsafeSysctls:
     - net.core.somaxconn
+    - net.ipv4.tcp_rmem
+    - net.ipv4.tcp_wmem
   topologyManager:
     policy: best-effort
     scope: pod

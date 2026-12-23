@@ -1,0 +1,10 @@
+# Minimal kubelet sysctl allowlist for non-data pools (`default-pool` in prod
+# and the single-node `demo` pool). Keeps default CPU/memory/THP settings while
+# allowing Valkey Sentinel quorum pods (which inherit podSecurityContext.sysctls
+# from the valkey/valkey Helm chart) and standalone demo pods to apply
+# pod-namespaced TCP sysctls across GKE 1.31+ without SysctlForbidden errors.
+kubeletConfig:
+  allowedUnsafeSysctls:
+    - net.core.somaxconn
+    - net.ipv4.tcp_rmem
+    - net.ipv4.tcp_wmem
