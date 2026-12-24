@@ -20,10 +20,12 @@ horizontal elasticity** on GKE.
     backup/restore Jobs) and a dedicated tainted `valkey-pool` (`c4-standard-4`,
     `hyperdisk-balanced`, label `workload=valkey`, taint
     `dedicated=valkey:NoSchedule`) reserved 100% for Valkey data pods.
-  - **Node system config** ([templates/gke.node-system-config.yml](templates/gke.node-system-config.yml)):
-    disables Transparent Huge Pages (`TRANSPARENT_HUGEPAGE_ENABLED_NEVER` /
-    `DEFRAG_NEVER`), sets `vm.overcommit_memory=1`, `cpuManagerPolicy: static`,
-    `cpuCFSQuota: false`, `allowedUnsafeSysctls: [net.core.somaxconn, net.ipv4.tcp_rmem, net.ipv4.tcp_wmem]`,
+  - **Node system config** ([templates/gke.node-system-config.yml](templates/gke.node-system-config.yml)
+    for `valkey-pool`, [templates/gke.system-pool-config.yml](templates/gke.system-pool-config.yml)
+    for `default-pool`/`demo`): disables Transparent Huge Pages
+    (`TRANSPARENT_HUGEPAGE_ENABLED_NEVER` / `DEFRAG_NEVER`), sets
+    `vm.overcommit_memory=1`, `cpuManagerPolicy: static`, `cpuCFSQuota: false`,
+    `allowedUnsafeSysctls: [net.core.somaxconn, net.ipv4.tcp_rmem, net.ipv4.tcp_wmem]`,
     `diskIoScheduler.nodeAttachedDiskIoScheduler: none`, and TCP/socket backlog
     tuning.
   - **Guaranteed QoS + exclusive CPU pinning**: each Valkey pod gets `3` integer
@@ -128,9 +130,10 @@ All defaults live in [bin/config.sh](bin/config.sh) and can be overridden via en
 | `NODE_LOCATIONS` | *(auto 3 zones; `${ZONE}` if `SINGLE_ZONE=true`)* | Comma-separated zones for regional pools (e.g. zones with C4 capacity) |
 | `PROFILE` | `prod` | `prod` (split system + tainted C4 `valkey-pool`) or `demo` (1× `e2-standard-4`) |
 | `SINGLE_ZONE` | `false` | `true` pins all `prod` worker pools into `${ZONE}` behind a regional HA control plane |
-| `TLS_ENABLED` | `false` | `true` enables end-to-end TLS using `TLS_SECRET_NAME` (`valkey-tls`) |
-| `NETWORK` / `SUBNETWORK` | `default` / *(auto)* | Custom/Shared VPC network and subnetwork (set `CREATE_CLOUD_NAT=false` if VPC already has Cloud NAT) |
+| `TLS_ENABLED` / `TLS_SECRET_NAME` | `false` / `valkey-tls` | `TLS_ENABLED=true` enables end-to-end TLS using `TLS_SECRET_NAME` (`ca.crt`, `tls.crt`, `tls.key`) |
+| `NETWORK` / `SUBNETWORK` / `CREATE_CLOUD_NAT` | `default` / *(auto)* / `true` | Custom/Shared VPC network and subnetwork (supports `--mtu=8896` VPCs; set `CREATE_CLOUD_NAT=false` if VPC already has Cloud NAT) |
 | `NODE_SERVICE_ACCOUNT` | *(GCE default)* | Optional least-privilege IAM Service Account for GKE nodes |
+| `GKE_RELEASE_CHANNEL` | `regular` | GKE release channel (`rapid`, `regular`, `stable`) |
 | `MACHINE_TYPE` / `SYSTEM_MACHINE_TYPE` | `c4-standard-4` / `e2-standard-2` | Node machine types for `valkey-pool` and `default-pool` (`SYSTEM_DISK_SIZE=100` GiB) |
 | `NUM_NODES` / `MIN_NODES` / `MAX_NODES` | `2` / `2` / `6` per zone (`6` / `6` / `18` if `SINGLE_ZONE=true`) | `valkey-pool` initial size and Cluster Autoscaler bounds |
 
@@ -296,6 +299,45 @@ make chaos-failover       # graceful primary deletion (shutdown-on-sigterm failo
 make chaos-hard-failover  # forced SIGKILL crash (cluster-node-timeout automatic election)
 make chaos-drain          # cordon & drain a primary's C4 node (PDB + Hyperdisk reattach)
 ```
+
+## Performance Tuning Guide (Workload-Specific Knobs)
+
+The default production profile is tuned as a universal bare-metal-class baseline
+on `c4-standard-4` (3 shards × 2 pods, AOF + RDB persistence enabled,
+`pipeline=1`, 100 concurrent clients):
+
+- **Multi-AZ plaintext baseline** (live-measured): `~151k ops/s`, `p50 0.62 ms`,
+  `p99 1.69 ms`, `p99.9 3.27 ms`, `max_fork 6.99 ms`.
+- **Single-zone end-to-end TLS baseline** (live-measured): `~124k ops/s`,
+  `p50 0.78 ms`, `p99 1.54 ms`, `p99.9 3.69 ms`, `max_fork 0.86 ms`.
+
+Beyond this baseline, further tuning involves workload-specific trade-offs. Apply
+only the knobs that match bottlenecks observed in your workload:
+
+### Scenario Optimization Matrix
+
+| Workload / Bottleneck | Recommended Change | Where to Configure | Expected Benefit | Trade-off / Requirement |
+|---|---|---|---|---|
+| **Pure in-memory cache** (no durability needed) | `appendonly: "no"`, `save: ""`, `maxmemory: "8589934592"` (80% of 10 GiB), `maxmemory-policy: "allkeys-lru"` (or `allkeys-lfu`) | `templates/valkey.cluster.yml` (`spec.config`) | Eliminates all `fork()`/CoW overhead & disk fsync; +33% usable memory per shard | Data is volatile across full-shard restarts |
+| **AOF + replica GCS backup** (reduce primary fork jitter) | Keep `appendonly: "yes"` (Valkey 9 defaults to `aof-use-rdb-preamble yes`) + `bin/backup.sh` replica `BGSAVE`; set `save: ""` | `templates/valkey.cluster.yml` (`spec.config`) | Eliminates redundant periodic RDB `fork()` / CoW spikes on primaries; explicit replica `BGSAVE` still works | Relies on AOF + scheduled replica RDB backups for recovery |
+| **Large values (> 1.4 KB), heavy pipelining (`MGET`/`MSET`), fast replication & resharding** | Create a custom GCP VPC with **Jumbo Frames (`--mtu=8896`)** and deploy into it via `NETWORK=<vpc> SUBNETWORK=<subnet>` | `gcloud compute networks create ... --mtu=8896` + `bin/gke.sh` env vars | GKE Dataplane V2 + C4 gVNIC inherit MTU 8896 onto pods; up to ~6× fewer packets/interrupts for large transfers, `repl-diskless-sync`, and `CLUSTER MIGRATESLOTS` | Keep clients and Valkey in the same 8896 VPC; allow ICMP PMTUD for 1460-MTU external paths |
+| **Ultra-low single-zone tail latency** (`SINGLE_ZONE=true`) | Add `--placement-type=COMPACT` to `valkey-pool` creation (compatible with `--enable-autoscaling` on single-zone C4 pools, up to 1,500 nodes/group) | `bin/gke.sh` (`pool_args`) | Physically co-locates C4 VMs on nearby racks/ToR switches, lowering gossip, replication RTT, and `p99`/`p99.9` jitter | Single-zone only; rapid large scale-ups may face tighter zonal rack density |
+| **Strict sub-ms `p99.9` SLA** (eliminate SMT sibling jitter) | Use `MACHINE_TYPE=c4-standard-8` (or larger) with `--threads-per-core=1` (disables Intel Hyper-Threading; immutable at pool creation) | `bin/gke.sh` (`pool_args`) + `bin/config.sh` | On `c4-standard-4` (2 physical cores × 2 SMT), pinned vCPUs `1–3` share 1 physical core with vCPU `0` (kubelet/Cilium/softirq). `c4-standard-8 --threads-per-core=1` gives 4 dedicated physical cores (3 pure cores for Valkey + 1 for OS) | Billed for the full machine shape (~2× compute cost per node) |
+| **Read-heavy multi-AZ workloads** (cut RTT & cross-AZ egress cost) | Enable **`ReadOnly` + `RouteByLatency`** in your Valkey/Redis client (`go-redis`, Lettuce, Jedis, valkey-glide; also `read_only` / `route_by_latency` in `stress/config.yaml`) | Application client config | Routes reads to the same-AZ replica, cutting read latency ~40–50% (~0.5 ms cross-AZ RTT saved) and reducing cross-AZ traffic fees ($0.01/GB) by 50–80% | Eventual consistency (microsecond–millisecond replication lag) |
+| **TLS handshake & crypto overhead** (`TLS_ENABLED=true`) | Set `tls-protocols: "TLSv1.3"` and keep `io-threads >= 3` (Valkey 8/9 offloads TLS handshakes & crypto to I/O threads) | `templates/valkey.cluster.yml` (`spec.config`) | 1-RTT TLS 1.3 handshakes + Intel C4 AES-NI/VAES hardware AEAD ciphers | Requires TLS 1.3-capable clients (Go 1.13+, Java 11+, Python 3.7+, OpenSSL 1.1.1+) |
+| **High connection churn / burst sockets / older GKE 1.31–1.33** | Add `net.core.rmem_default: '262144'`, `net.core.wmem_default: '262144'`, `net.core.optmem_max: '65536'`, `net.netfilter.nf_conntrack_max: '524288'` (GKE >= 1.32); pass `--addons=NodeLocalDNS` on GKE 1.31–1.33 (default on >= 1.34.1); on client/stress pools set `net.ipv4.ip_local_port_range: '32768 60999'` | `templates/gke.node-system-config.yml` & `bin/gke.sh` | Faster socket buffer ramp-up on new connections, conntrack headroom for host/NAT churn, local DNS cache on older GKE; avoids GKE NodePort range `30000–32767` | Low risk; `nf_conntrack_max` requires GKE >= 1.32 |
+| **Vertical large shards (`>= 48 vCPU`, multi-NUMA C4)** | Change `topologyManager.policy` to `single-numa-node`; add `--network-performance-configs=total-egress-bandwidth-tier=TIER_1` (scales 100 → 200 Gbps); scale `io-threads` up to `min(pinned_cores, 8)` (leave 1–2 cores for OS/forks) | `templates/gke.node-system-config.yml`, `bin/gke.sh`, `templates/valkey.cluster.yml` | Keeps Valkey memory & CPU within 1 NUMA domain and unlocks 200 Gbps egress on large shapes | `TIER_1` on C4 requires `>= 48 vCPU` (`c4-standard-48`+); additional network tier billing |
+| **Write-heavy persistence (> 50 GiB/shard with AOF)** | Raise `provisioned-iops-on-create` (up to `500 × GiB`) and `provisioned-throughput-on-create` above default `6000 IOPS / 280 MiB/s` | `templates/storageclass.hyperdisk-retain.yml` | Prevents disk queueing during concurrent `appendfsync everysec` + AOF rewrite + RDB `BGSAVE` | Billed per provisioned IOPS and MiB/s |
+| **Active defragmentation micro-stutters** | Set `active-defrag-cycle-min: "1"` and `active-defrag-cycle-max: "15"` (down from default `25`) | `templates/valkey.cluster.yml` (`spec.config`) | Bounds background defrag CPU budget under latency-sensitive bursts | Slower memory fragmentation reclamation |
+| **Low-concurrency microsecond polling** | Set `net.core.busy_poll: '50'` and `net.core.busy_read: '50'` | `templates/gke.node-system-config.yml` (`linuxConfig.sysctl`) | Can shave 20–50 µs off p50/p99 by polling NIC Rx queues before sleeping | Burns continuous CPU and can reduce peak QPS under saturation; always A/B test |
+
+### GKE Pitfalls & Anti-Patterns (Do Not Enable)
+
+- **`net.ipv4.tcp_congestion_control: 'bbr'`**: Explicitly **unsupported when GKE Dataplane V2 is enabled**. Disabling Dataplane V2 (reverting to `iptables`) causes a major net regression, and default `cubic` already saturates low-loss sub-ms GCP VPC links.
+- **`hostNetwork: true`**: Bypasses Kubernetes `NetworkPolicy` isolation (breaking port `16379` cluster-bus lockdown), conflicts with pod-scoped `securityContext.sysctls`, breaks Headless Service pod DNS assumptions, and causes host port collisions (`6379`/`16379`/`9121`). Unnecessary with Dataplane V2 eBPF.
+- **`TIER_1` on `c4-standard-4` through `c4-standard-32`**: Not supported by GCE (`>= 48 vCPU` required on C4); `c4-standard-4` already provides 23 Gbps via gVNIC.
+- **`io-threads-do-reads yes`**: Deprecated/no-op in Valkey 8 & 9—Valkey's redesigned async I/O threads automatically handle reads, writes, RESP parsing, and TLS whenever `io-threads > 1`.
+- **Valkey 9 RDMA (`valkey-rdma.so`) / Multipath TCP (MPTCP)**: C4 VMs do not expose RoCEv2/InfiniBand RDMA (limited to AI/HPC A3 Ultra/A4/H4D shapes), and single-NIC gVNIC pods do not gain from MPTCP.
 
 ## Other Topologies
 
